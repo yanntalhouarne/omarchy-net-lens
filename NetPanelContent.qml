@@ -367,11 +367,37 @@ Item {
                 anchors.rightMargin: Style.space(7)
                 verticalAlignment: TextInput.AlignVCenter
                 echoMode: TextInput.Password
+                maximumLength: 128
                 color: popup.fg
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
                 clip: true
                 onAccepted: if (!popup.savingZtToken) popup.saveZtTokenRequested(text)
+                // Route all keyboard paste shortcuts through the bounded Python helper instead of native Qt clipboard read
+                Keys.onShortcutOverride: function(event) {
+                  if (event.matches(StandardKey.Paste)
+                      || (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier))
+                      || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+                    event.accepted = true
+                  }
+                }
+                Keys.onPressed: function(event) {
+                  if (event.matches(StandardKey.Paste)
+                      || (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier))
+                      || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+                    event.accepted = true
+                    popup.pasteZtTokenRequested()
+                  }
+                }
+                // Block middle-click primary-selection paste & right-click context paste on the secret field
+                MouseArea {
+                  anchors.fill: parent
+                  acceptedButtons: Qt.MiddleButton | Qt.RightButton
+                  onPressed: function(mouse) {
+                    mouse.accepted = true
+                    if (mouse.button === Qt.MiddleButton) popup.pasteZtTokenRequested()
+                  }
+                }
                 PlainText {
                   visible: ztTokenInput.text.length === 0
                   anchors.verticalCenter: parent.verticalCenter
