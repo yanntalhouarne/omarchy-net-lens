@@ -57,6 +57,9 @@
   "latency.gateway": "Gateway",
   "latency.dns": "DNS",
   "latency.peer": "Peer",
+  "latency.publicFallback": "Öffentlicher DNS-Fallback (Cloudflare 1.1.1.1 · Google 8.8.8.8)",
+  "latency.publicFallbackOn": "Ein",
+  "latency.publicFallbackOff": "Aus",
 
   "toast.copied": "%1 kopiert",
   "toast.wolSent": "Magic Packet an %1 gesendet",

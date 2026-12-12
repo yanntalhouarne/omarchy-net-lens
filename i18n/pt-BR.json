@@ -57,6 +57,9 @@
   "latency.gateway": "Gateway",
   "latency.dns": "DNS",
   "latency.peer": "Par",
+  "latency.publicFallback": "Sondas DNS públicas (Cloudflare 1.1.1.1 · Google 8.8.8.8)",
+  "latency.publicFallbackOn": "Ativo",
+  "latency.publicFallbackOff": "Desligado",
 
   "toast.copied": "Copiado %1",
   "toast.wolSent": "Pacote mágico enviado para %1",

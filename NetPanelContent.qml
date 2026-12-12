@@ -12,6 +12,7 @@ Item {
   required property var strings
   property bool open: false
   property string activeTab: "meshes"
+  property bool allowPublicFallbackProbes: false
 
   property var meshesList: []
   property var interfacesList: []
@@ -36,6 +37,7 @@ Item {
   signal tabSelected(string tab)
   signal closeRequested()
   signal refreshRequested(bool withProbe)
+  signal togglePublicFallbackRequested()
   signal wakeRequested(var device)
   signal saveWolRequested(string nameVal, string macVal, string ipVal)
   signal removeWolRequested(string devId, string devName)
@@ -1007,6 +1009,66 @@ Item {
               foreground: popup.fg
               accent: popup.accent
               onClicked: popup.refreshRequested(true)
+            }
+          }
+
+          // Explicit opt-in for third-party public DNS fallback probes (off by default)
+          Rectangle {
+            width: parent.width
+            implicitHeight: Math.max(Style.space(28), optInRow.implicitHeight + Style.space(8))
+            radius: Math.max(2, popup._cardRadius() - 2)
+            color: Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.03)
+            border.width: Style.spacing.hairline
+            border.color: popup.allowPublicFallbackProbes
+              ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.35)
+              : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.09)
+
+            RowLayout {
+              id: optInRow
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(8)
+              anchors.rightMargin: Style.space(6)
+              spacing: Style.space(8)
+
+              PlainText {
+                Layout.fillWidth: true
+                elide: Text.ElideRight
+                text: strings.t("latency.publicFallback")
+                color: popup.muted
+                font.family: Style.font.family
+                font.pixelSize: Math.max(9, Style.font.caption - 1)
+              }
+
+              Rectangle {
+                implicitWidth: optBtnTxt.implicitWidth + Style.space(14)
+                implicitHeight: Style.space(20)
+                radius: height / 2
+                color: popup.allowPublicFallbackProbes
+                  ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.20)
+                  : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.08)
+                border.width: Style.spacing.hairline
+                border.color: popup.allowPublicFallbackProbes
+                  ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.55)
+                  : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.16)
+
+                PlainText {
+                  id: optBtnTxt
+                  anchors.centerIn: parent
+                  text: popup.allowPublicFallbackProbes ? strings.t("latency.publicFallbackOn") : strings.t("latency.publicFallbackOff")
+                  color: popup.allowPublicFallbackProbes ? popup.accent : popup.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  font.bold: true
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: popup.togglePublicFallbackRequested()
+                }
+              }
             }
           }
 

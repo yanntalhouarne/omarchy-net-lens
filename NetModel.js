@@ -98,6 +98,19 @@ function computeHealthState(summary) {
   return "ok"
 }
 
+function mergeInlineSettings(existing, patch) {
+  var next = {}
+  if (existing && typeof existing === "object") {
+    var keys = Object.keys(existing)
+    for (var i = 0; i < keys.length; i++) next[keys[i]] = existing[keys[i]]
+  }
+  if (patch && typeof patch === "object") {
+    var pkeys = Object.keys(patch)
+    for (var j = 0; j < pkeys.length; j++) next[pkeys[j]] = patch[pkeys[j]]
+  }
+  return next
+}
+
 function buildBarTooltip(summary, labels) {
   var s = summary || {}
   var L = labels || {}

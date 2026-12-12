@@ -538,7 +538,53 @@ def _write_wol_devices(devices: list[dict[str, Any]], wol_path: str = WOL_PATH) 
         raise
 
 
-def cmd_snapshot(probe: bool = False, wol_path: str = WOL_PATH) -> dict[str, Any]:
+PUBLIC_FALLBACK_DNS = (
+    ("Cloudflare DNS", "1.1.1.1"),
+    ("Google DNS", "8.8.8.8"),
+)
+
+
+def build_probe_targets(
+    gateway: dict[str, Any],
+    dns_servers: list[str],
+    meshes: list[dict[str, Any]],
+    wol_devices: list[dict[str, Any]],
+    allow_public_fallback: bool = False,
+) -> list[tuple[str, str, str, tuple[int, ...]]]:
+    targets: list[tuple[str, str, str, tuple[int, ...]]] = []
+    seen_probe_ips: set[str] = set()
+
+    def add_probe(label: str, ip: str, kind: str, ports: tuple[int, ...]) -> None:
+        cip = normalize_ipv4(ip)
+        if cip and cip not in seen_probe_ips and len(targets) < MAX_PROBES:
+            seen_probe_ips.add(cip)
+            targets.append((label, cip, kind, ports))
+
+    gw_ip = str((gateway or {}).get("ip") or "")
+    if gw_ip:
+        add_probe("Gateway", gw_ip, "gateway", (53, 80, 443, 22))
+    for ns in (dns_servers or [])[:2]:
+        if normalize_ipv4(ns) and not str(ns).startswith("127."):
+            add_probe(f"DNS {ns}", ns, "dns", (53, 443, 80))
+    if allow_public_fallback and not any(t[2] == "dns" for t in targets):
+        for label, pub_ip in PUBLIC_FALLBACK_DNS:
+            add_probe(label, pub_ip, "dns", (443, 53))
+
+    for m in meshes or []:
+        for p in (m.get("peers") or [])[:4]:
+            add_probe(str(p.get("name") or p.get("ip") or ""), str(p.get("ip") or ""), "peer", (22, 8006, 443, 80))
+    for d in (wol_devices or [])[:4]:
+        if d.get("ip"):
+            add_probe(str(d.get("name") or d.get("ip") or ""), str(d.get("ip") or ""), "peer", (22, 445, 47989, 80, 443))
+
+    return targets
+
+
+def cmd_snapshot(
+    probe: bool = False,
+    allow_public_fallback: bool = False,
+    wol_path: str = WOL_PATH,
+) -> dict[str, Any]:
     ip_bin = shutil.which("ip")
     addr_json = _run_cmd([ip_bin, "-j", "addr", "show"], 1.5)[1] if ip_bin else "[]"
     route_json = _run_cmd([ip_bin, "-j", "route", "show"], 1.5)[1] if ip_bin else "[]"
@@ -643,30 +689,13 @@ def cmd_snapshot(probe: bool = False, wol_path: str = WOL_PATH) -> dict[str, Any
     probes: list[dict[str, Any]] = []
 
     if probe:
-        targets: list[tuple[str, str, str, tuple[int, ...]]] = []
-        seen_probe_ips: set[str] = set()
-
-        def add_probe(label: str, ip: str, kind: str, ports: tuple[int, ...]) -> None:
-            cip = normalize_ipv4(ip)
-            if cip and cip not in seen_probe_ips and len(targets) < MAX_PROBES:
-                seen_probe_ips.add(cip)
-                targets.append((label, cip, kind, ports))
-
-        if gateway["ip"]:
-            add_probe("Gateway", gateway["ip"], "gateway", (53, 80, 443, 22))
-        for ns in dns_servers[:2]:
-            if normalize_ipv4(ns) and not ns.startswith("127."):
-                add_probe(f"DNS {ns}", ns, "dns", (53, 443, 80))
-        if not any(t[2] == "dns" for t in targets):
-            add_probe("Cloudflare DNS", "1.1.1.1", "dns", (443, 53))
-            add_probe("Google DNS", "8.8.8.8", "dns", (443, 53))
-
-        for m in meshes:
-            for p in m["peers"][:4]:
-                add_probe(p["name"], p["ip"], "peer", (22, 8006, 443, 80))
-        for d in wol_devices[:4]:
-            if d["ip"]:
-                add_probe(d["name"], d["ip"], "peer", (22, 445, 47989, 80, 443))
+        targets = build_probe_targets(
+            gateway=gateway,
+            dns_servers=dns_servers,
+            meshes=meshes,
+            wol_devices=wol_devices,
+            allow_public_fallback=allow_public_fallback,
+        )
 
         rtt_by_ip: dict[str, int] = {}
         if targets:
@@ -807,6 +836,7 @@ def main(argv: list[str]) -> int:
 
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("--probe", action="store_true")
+    p_snap.add_argument("--allow-public-fallback", action="store_true")
 
     p_wake = sub.add_parser("wake")
     p_wake.add_argument("--mac", required=True)
@@ -823,7 +853,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     if ns.cmd == "snapshot":
-        res = cmd_snapshot(probe=ns.probe)
+        res = cmd_snapshot(probe=ns.probe, allow_public_fallback=ns.allow_public_fallback)
     elif ns.cmd == "wake":
         res = cmd_wake(ns.mac)
     elif ns.cmd == "save-wol":

@@ -16,9 +16,10 @@ BarWidget {
   property string activeTab: "meshes" // "meshes" | "wol" | "interfaces" | "latency"
   property bool demoMode: false
 
-  readonly property int refreshIntervalSec: Math.max(10, Math.min(120, Number(pluginSettings.refreshIntervalSec) || 20))
-  readonly property bool showBarBadge: pluginSettings.showBarBadge !== undefined ? Boolean(pluginSettings.showBarBadge) : true
-  readonly property bool probePeersOnOpen: pluginSettings.probePeersOnOpen !== undefined ? Boolean(pluginSettings.probePeersOnOpen) : true
+  readonly property int refreshIntervalSec: Math.max(10, Math.min(120, Math.round(Number(setting("refreshIntervalSec", 20)) || 20)))
+  readonly property bool showBarBadge: setting("showBarBadge", false) === true
+  readonly property bool probePeersOnOpen: setting("probePeersOnOpen", true) !== false
+  readonly property bool allowPublicFallbackProbes: setting("allowPublicFallbackProbes", false) === true
 
   property var meshesList: []
   property var interfacesList: []
@@ -37,48 +38,54 @@ BarWidget {
   property bool toastIsError: false
 
   readonly property var demoData: demoMode ? Model.buildDemoState() : null
-  readonly property var effectiveMeshes: demoMode ? demoData.meshes : meshesList
-  readonly property var effectiveInterfaces: demoMode ? demoData.interfaces : interfacesList
-  readonly property var effectiveGateway: demoMode ? demoData.gateway : gatewayInfo
-  readonly property var effectiveDns: demoMode ? demoData.dns : dnsList
-  readonly property var effectiveWolDevices: demoMode ? demoData.wolDevices : wolDevicesList
-  readonly property var effectiveLanNeighbors: demoMode ? demoData.lanNeighbors : lanNeighborsList
-  readonly property var effectiveProbes: demoMode ? demoData.probes : probesList
-  readonly property var effectiveSummary: demoMode ? demoData.summary : summaryInfo
+  readonly property var effectiveMeshes: (demoMode && demoData) ? demoData.meshes : meshesList
+  readonly property var effectiveInterfaces: (demoMode && demoData) ? demoData.interfaces : interfacesList
+  readonly property var effectiveGateway: (demoMode && demoData) ? demoData.gateway : gatewayInfo
+  readonly property var effectiveDns: (demoMode && demoData) ? demoData.dns : dnsList
+  readonly property var effectiveWolDevices: (demoMode && demoData) ? demoData.wolDevices : wolDevicesList
+  readonly property var effectiveLanNeighbors: (demoMode && demoData) ? demoData.lanNeighbors : lanNeighborsList
+  readonly property var effectiveProbes: (demoMode && demoData) ? demoData.probes : probesList
+  readonly property var effectiveSummary: (demoMode && demoData) ? demoData.summary : summaryInfo
 
   readonly property string healthState: Model.computeHealthState(effectiveSummary)
   readonly property string barBadgeText: Model.formatBarBadge(effectiveSummary)
-  readonly property string helperPath: Qt.resolvedUrl("helpers/net_helper.py").toString().replace(/^file:\/\//, "")
-
-  readonly property color fgCol: Commons.Color.bar.text
-  readonly property color accentCol: Commons.Color.accent
-  readonly property color warnCol: Commons.Color.warning
-  readonly property color critCol: Commons.Color.urgent
-
-  readonly property color indicatorColor: {
-    if (healthState === "error") return critCol
-    if (healthState === "warn") return warnCol
-    return fgCol
+  readonly property int meshesOnline: (effectiveSummary && Number(effectiveSummary.meshesOnline)) ? Number(effectiveSummary.meshesOnline) : 0
+  readonly property string pluginDir: {
+    var u = String(Qt.resolvedUrl("."))
+    if (u.indexOf("file://") === 0) u = u.slice(7)
+    return u.replace(/\/+$/, "")
   }
+  readonly property string helperPath: pluginDir + "/helpers/net_helper.py"
+
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
 
   Commons.Translations {
     id: strings
     directory: Qt.resolvedUrl("i18n").toString()
   }
 
-  tooltipText: Model.buildBarTooltip(effectiveSummary, {
-    title: strings.t("plugin.name"),
-    meshes: strings.t("tooltip.meshes"),
-    peers: strings.t("tooltip.peers"),
-    primaryIp: strings.t("tooltip.primaryIp"),
-    offline: strings.t("tooltip.offline"),
-    hint: strings.t("tooltip.hint")
-  })
-
   function _showToast(msg, isErr) {
     toastText = String(msg || "")
     toastIsError = Boolean(isErr)
     if (toastText) toastTimer.restart()
+  }
+
+  function _persistPatch(patch) {
+    var next = Model.mergeInlineSettings(root.settings, patch)
+    next.id = root.moduleName
+    root.settings = next
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function") {
+      root.bar.shell.updateEntryInline(root.moduleName, next)
+    }
+  }
+
+  function togglePublicFallback() {
+    var nextVal = !allowPublicFallbackProbes
+    if (!demoMode) {
+      _persistPatch({ allowPublicFallbackProbes: nextVal })
+      refreshSnapshot(true, nextVal)
+    }
   }
 
   function open(tab) {
@@ -91,13 +98,17 @@ BarWidget {
     popupOpen = false
   }
 
-  function refreshSnapshot(withProbe) {
+  function refreshSnapshot(withProbe, forcePublicFallback) {
     if (demoMode || snapshotProc.running) return
     loadingSnapshot = true
     probingLatency = Boolean(withProbe)
     snapshotProc.buf = ""
+    var usePublicFallback = forcePublicFallback !== undefined ? Boolean(forcePublicFallback) : allowPublicFallbackProbes
     var cmd = ["python3", "-B", helperPath, "snapshot"]
-    if (withProbe) cmd.push("--probe")
+    if (withProbe) {
+      cmd.push("--probe")
+      if (usePublicFallback) cmd.push("--allow-public-fallback")
+    }
     snapshotProc.command = cmd
     snapshotProc.running = true
     snapshotWatchdog.restart()
@@ -293,7 +304,7 @@ BarWidget {
           root.lastError = ""
           var lbl = (d.device && d.device.name) ? d.device.name : "device"
           root._showToast(strings.t("toast.wolSaved").arg(lbl), false)
-          if (panelLoader.item) panelLoader.item.onWolSaved()
+          panel.onWolSaved()
           root.refreshSnapshot(true)
         } else {
           root.lastError = (d && d.error) ? String(d.error) : strings.t("error.requestFailed")
@@ -337,124 +348,107 @@ BarWidget {
     }
   }
 
-  // ==================== BAR INDICATOR ====================
-  Item {
-    id: barItem
-    implicitWidth: root.barVertical ? Style.space(24) : barRow.implicitWidth + Style.space(8)
-    implicitHeight: root.barVertical ? barCol.implicitHeight + Style.space(6) : Style.space(22)
+  // ==================== COMPACT BAR INDICATOR ====================
+  WidgetButton {
+    id: button
+    bar: root.bar
+    text: ""
+    labelVisible: false
+    hasVisualContent: true
+    fixedWidth: root.vertical ? -1 : Math.ceil(barRow.implicitWidth + Style.spaceReal(9))
+    fixedHeight: root.vertical ? Math.ceil(barRow.implicitHeight + Style.spaceReal(7)) : -1
+    tooltipText: Model.buildBarTooltip(root.effectiveSummary, {
+      title: strings.t("plugin.name"),
+      meshes: strings.t("tooltip.meshes"),
+      peers: strings.t("tooltip.peers"),
+      primaryIp: strings.t("tooltip.primaryIp"),
+      offline: strings.t("tooltip.offline"),
+      hint: strings.t("tooltip.hint")
+    })
+
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.MiddleButton) {
+        root.refreshSnapshot(true)
+      } else if (mouseButton === Qt.RightButton) {
+        if (root.popupOpen && root.activeTab === "wol") root.close()
+        else root.open("wol")
+      } else {
+        if (root.popupOpen) root.close()
+        else root.open("meshes")
+      }
+    }
 
     Row {
       id: barRow
-      visible: !root.barVertical
       anchors.centerIn: parent
       spacing: Style.space(5)
 
-      Rectangle {
-        visible: root.healthState === "warn" || root.healthState === "error"
-        width: Style.space(6)
-        height: Style.space(6)
-        radius: width / 2
-        color: root.healthState === "error" ? root.critCol : root.warnCol
-        anchors.verticalCenter: parent.verticalCenter
-      }
-
       NetLensIcon {
-        width: Style.space(14)
-        height: Style.space(14)
-        iconColor: root.indicatorColor
+        id: barIcon
+        width: Math.max(15, Math.round(Style.font.body + 2))
+        height: width
         anchors.verticalCenter: parent.verticalCenter
-      }
-
-      PlainText {
-        visible: root.showBarBadge && root.barBadgeText.length > 0
-        text: root.barBadgeText
-        color: root.fgCol
-        font.family: Style.font.family
-        font.pixelSize: Style.font.bodySmall
-        font.bold: true
-        anchors.verticalCenter: parent.verticalCenter
-      }
-    }
-
-    Column {
-      id: barCol
-      visible: root.barVertical
-      anchors.centerIn: parent
-      spacing: Style.space(2)
-
-      NetLensIcon {
-        width: Style.space(14)
-        height: Style.space(14)
-        iconColor: root.indicatorColor
-        anchors.horizontalCenter: parent.horizontalCenter
-      }
-
-      PlainText {
-        visible: root.showBarBadge && root.barBadgeText.length > 0
-        text: root.barBadgeText.split(" ")[0]
-        color: root.fgCol
-        font.family: Style.font.family
-        font.pixelSize: Math.max(9, Style.font.caption - 1)
-        font.bold: true
-        anchors.horizontalCenter: parent.horizontalCenter
-      }
-    }
-
-    MouseArea {
-      anchors.fill: parent
-      acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
-      cursorShape: Qt.PointingHandCursor
-      onClicked: function(mouse) {
-        if (mouse.button === Qt.MiddleButton) {
-          root.refreshSnapshot(true)
-        } else if (mouse.button === Qt.RightButton) {
-          if (root.popupOpen && root.activeTab === "wol") root.close()
-          else root.open("wol")
-        } else {
-          if (root.popupOpen) root.close()
-          else root.open("meshes")
+        iconColor: {
+          if (root.healthState === "error") return Commons.Color.urgent
+          if (root.healthState === "warn") return Commons.Color.warning
+          if (root.meshesOnline > 0) return Commons.Color.accent
+          return root.bar ? root.bar.barForeground : Commons.Color.foreground
         }
+      }
+
+      PlainText {
+        visible: root.showBarBadge && !root.vertical && root.barBadgeText.length > 0
+        text: root.barBadgeText
+        color: root.bar ? root.bar.barForeground : Commons.Color.foreground
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Math.max(10, Math.round(Style.font.bodySmall))
+        font.bold: true
+        anchors.verticalCenter: parent.verticalCenter
       }
     }
   }
 
   // ==================== KEYBOARD PANEL POPUP ====================
   KeyboardPanel {
-    id: panel
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
     open: root.popupOpen
-    anchorItem: barItem
-    onDismissed: root.close()
+    focusTarget: panel.defaultFocusTarget
+    contentWidth: popup.fittedContentWidth(Style.space(544))
+    contentHeight: popup.fittedContentHeight(panel.implicitHeight)
 
-    Loader {
-      id: panelLoader
-      active: panel.open
-      sourceComponent: NetPanelContent {
-        strings: strings
-        open: panel.open
-        activeTab: root.activeTab
-        meshesList: root.effectiveMeshes
-        interfacesList: root.effectiveInterfaces
-        gatewayInfo: root.effectiveGateway
-        dnsList: root.effectiveDns
-        wolDevicesList: root.effectiveWolDevices
-        lanNeighborsList: root.effectiveLanNeighbors
-        probesList: root.effectiveProbes
-        summaryInfo: root.effectiveSummary
-        loadingSnapshot: root.loadingSnapshot
-        probingLatency: root.probingLatency
-        wakingDevice: root.wakingDevice
-        lastError: root.lastError
-        toastText: root.toastText
-        toastIsError: root.toastIsError
+    NetPanelContent {
+      id: panel
+      width: parent.width
+      strings: strings
+      open: root.popupOpen
+      activeTab: root.activeTab
+      allowPublicFallbackProbes: root.allowPublicFallbackProbes
+      meshesList: root.effectiveMeshes
+      interfacesList: root.effectiveInterfaces
+      gatewayInfo: root.effectiveGateway
+      dnsList: root.effectiveDns
+      wolDevicesList: root.effectiveWolDevices
+      lanNeighborsList: root.effectiveLanNeighbors
+      probesList: root.effectiveProbes
+      summaryInfo: root.effectiveSummary
+      loadingSnapshot: root.loadingSnapshot
+      probingLatency: root.probingLatency
+      wakingDevice: root.wakingDevice
+      lastError: root.lastError
+      toastText: root.toastText
+      toastIsError: root.toastIsError
 
-        onTabSelected: function(tab) { root.activeTab = tab }
-        onCloseRequested: root.close()
-        onRefreshRequested: function(withProbe) { root.refreshSnapshot(withProbe) }
-        onWakeRequested: function(dev) { root.sendWake(dev) }
-        onSaveWolRequested: function(nm, mc, ip) { root.saveWolDevice(nm, mc, ip) }
-        onRemoveWolRequested: function(id, nm) { root.removeWolDevice(id, nm) }
-        onCopyRequested: function(txt) { root.copyValue(txt) }
-      }
+      onTabSelected: function(tab) { root.activeTab = tab }
+      onCloseRequested: root.close()
+      onRefreshRequested: function(withProbe) { root.refreshSnapshot(withProbe) }
+      onTogglePublicFallbackRequested: root.togglePublicFallback()
+      onWakeRequested: function(dev) { root.sendWake(dev) }
+      onSaveWolRequested: function(nm, mc, ip) { root.saveWolDevice(nm, mc, ip) }
+      onRemoveWolRequested: function(id, nm) { root.removeWolDevice(id, nm) }
+      onCopyRequested: function(txt) { root.copyValue(txt) }
     }
   }
 }

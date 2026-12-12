@@ -94,6 +94,26 @@ class NetHelperTest(unittest.TestCase):
         )
         self.assertTrue(json.loads(cli.stdout.strip())["ok"])
 
+    def test_public_fallback_probes_require_explicit_opt_in(self) -> None:
+        # When only a loopback DNS stub is configured, default probing must NOT contact 1.1.1.1 or 8.8.8.8.
+        gw = {"ip": "10.0.0.1", "iface": "eth0"}
+        default_targets = NH.build_probe_targets(gw, ["127.0.0.53"], [], [], allow_public_fallback=False)
+        default_ips = [t[1] for t in default_targets]
+        self.assertEqual(default_ips, ["10.0.0.1"])
+        self.assertNotIn("1.1.1.1", default_ips)
+        self.assertNotIn("8.8.8.8", default_ips)
+
+        # Opting in explicitly enables Cloudflare and Google fallback targets only when no configured resolver exists.
+        opt_in_targets = NH.build_probe_targets(gw, ["127.0.0.53"], [], [], allow_public_fallback=True)
+        opt_in_ips = [t[1] for t in opt_in_targets]
+        self.assertIn("1.1.1.1", opt_in_ips)
+        self.assertIn("8.8.8.8", opt_in_ips)
+
+        # When a non-loopback resolver is configured, public fallback is not added even if opted in.
+        configured_targets = NH.build_probe_targets(gw, ["10.0.0.53"], [], [], allow_public_fallback=True)
+        configured_ips = [t[1] for t in configured_targets]
+        self.assertEqual(configured_ips, ["10.0.0.1", "10.0.0.53"])
+
 
 if __name__ == "__main__":
     unittest.main()

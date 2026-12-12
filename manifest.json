@@ -24,8 +24,9 @@
   "settings": {
     "defaults": {
       "refreshIntervalSec": 20,
-      "showBarBadge": true,
-      "probePeersOnOpen": true
+      "showBarBadge": false,
+      "probePeersOnOpen": true,
+      "allowPublicFallbackProbes": false
     },
     "schema": [
       {
@@ -42,14 +43,21 @@
         "type": "boolean",
         "label": "Show active mesh badge in bar",
         "description": "Display a compact mesh label (e.g. ZT, TS, WG) beside the NetLens icon on horizontal bars.",
-        "defaultValue": true
+        "defaultValue": false
       },
       {
         "key": "probePeersOnOpen",
         "type": "boolean",
         "label": "Probe latency when opening popup",
-        "description": "Measure gateway, DNS, and mesh peer round-trip latency automatically when opening NetLens.",
+        "description": "Measure gateway, configured DNS, and mesh peer round-trip latency automatically when opening NetLens.",
         "defaultValue": true
+      },
+      {
+        "key": "allowPublicFallbackProbes",
+        "type": "boolean",
+        "label": "Allow public DNS fallback probes (1.1.1.1, 8.8.8.8)",
+        "description": "When no non-loopback DNS resolver is configured locally, optionally probe Cloudflare (1.1.1.1) and Google (8.8.8.8) during latency checks. Off by default.",
+        "defaultValue": false
       }
     ]
   }

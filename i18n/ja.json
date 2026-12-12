@@ -57,6 +57,9 @@
   "latency.gateway": "ゲートウェイ",
   "latency.dns": "DNS",
   "latency.peer": "ピア",
+  "latency.publicFallback": "パブリックDNS代替計測 (Cloudflare 1.1.1.1 · Google 8.8.8.8)",
+  "latency.publicFallbackOn": "オン",
+  "latency.publicFallbackOff": "オフ",
 
   "toast.copied": "%1 をコピーしました",
   "toast.wolSent": "%1 にマジックパケットを送信しました",
