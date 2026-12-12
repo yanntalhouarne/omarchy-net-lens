@@ -1266,6 +1266,33 @@ def cmd_clear_zt_token(token_path: str = ZT_TOKEN_PATH) -> dict[str, Any]:
     return {"ok": True, "ztTokenConfigured": False}
 
 
+def cmd_read_zt_clipboard(
+    argv_override: list[str] | None = None,
+    timeout: float = 1.5,
+    max_bytes: int = 256,
+) -> dict[str, Any]:
+    """Read a ZeroTier API token from clipboard with strict byte cap, deadline, and format validation."""
+    if argv_override is not None:
+        argv = argv_override
+    else:
+        wl_paste = shutil.which("wl-paste")
+        if not wl_paste:
+            return {"ok": False, "error": "wl-paste is not installed."}
+        argv = [wl_paste, "--no-newline", "--type", "text/plain"]
+
+    rc, out = _run_cmd(argv, timeout=timeout, max_bytes=max_bytes)
+    if rc == 124:
+        return {"ok": False, "error": "Clipboard read timed out."}
+    if rc == 122:
+        return {"ok": False, "error": "Clipboard content exceeds ZeroTier token size limit."}
+    if rc != 0:
+        return {"ok": False, "error": "Clipboard is empty or unreadable."}
+    tok = out.strip()
+    if not ZT_TOKEN_RE.match(tok):
+        return {"ok": False, "error": "Clipboard does not contain a valid ZeroTier API token."}
+    return {"ok": True, "token": tok}
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="net_helper.py", add_help=False)
     sub = parser.add_subparsers(dest="cmd")
@@ -1285,6 +1312,7 @@ def main(argv: list[str]) -> int:
 
     sub.add_parser("save-zt-token")
     sub.add_parser("clear-zt-token")
+    sub.add_parser("read-zt-clipboard")
 
     try:
         ns = parser.parse_args(argv)
@@ -1304,6 +1332,8 @@ def main(argv: list[str]) -> int:
         res = cmd_save_zt_token(sys.stdin.read(512))
     elif ns.cmd == "clear-zt-token":
         res = cmd_clear_zt_token()
+    elif ns.cmd == "read-zt-clipboard":
+        res = cmd_read_zt_clipboard()
     else:
         res = {"ok": False, "error": "Unknown command."}
 

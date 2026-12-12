@@ -186,9 +186,11 @@ BarWidget {
 
   function pasteZtToken() {
     if (demoMode || pasteZtProc.running) return
+    lastError = ""
     pasteZtProc.buf = ""
-    pasteZtProc.command = ["wl-paste", "--no-newline"]
+    pasteZtProc.command = ["python3", "-B", helperPath, "read-zt-clipboard"]
     pasteZtProc.running = true
+    pasteZtWatchdog.restart()
   }
 
   function saveZtToken(rawTok) {
@@ -247,7 +249,9 @@ BarWidget {
 
   Component.onDestruction: {
     snapshotWatchdog.stop()
+    pasteZtWatchdog.stop()
     if (snapshotProc.running) snapshotProc.running = false
+    if (pasteZtProc.running) pasteZtProc.running = false
     if (saveWolProc.running) {
       saveWolProc.payload = ""
       saveWolProc.stdinEnabled = false
@@ -385,15 +389,32 @@ BarWidget {
     }
   }
 
+  Timer {
+    id: pasteZtWatchdog
+    interval: 4000
+    onTriggered: {
+      if (pasteZtProc.running) {
+        pasteZtProc.running = false
+        pasteZtProc.buf = ""
+        root.lastError = strings.t("error.requestFailed")
+      }
+    }
+  }
+
   Process {
     id: pasteZtProc
     property string buf: ""
     stdout: SplitParser { onRead: function(line) { pasteZtProc.buf += line } }
-    onExited: function() {
-      var val = String(pasteZtProc.buf || "").trim()
-      if (val) {
+    onExited: function(code) {
+      pasteZtWatchdog.stop()
+      var d = null
+      try { d = JSON.parse(pasteZtProc.buf || "{}") } catch (e) {}
+      if (code === 0 && d && d.ok && d.token) {
+        root.lastError = ""
         root.pastedZtToken = ""
-        root.pastedZtToken = val
+        root.pastedZtToken = String(d.token)
+      } else {
+        root.lastError = (d && d.error) ? String(d.error) : strings.t("error.invalidZtToken")
       }
     }
   }

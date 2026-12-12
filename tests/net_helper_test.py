@@ -176,6 +176,43 @@ class NetHelperTest(unittest.TestCase):
                 os.chmod(ro_dir, 0o700)
                 os.chmod(ro_tok, 0o600)
 
+    def test_read_zt_clipboard_enforces_byte_cap_deadline_and_validation(self):
+        # 1. Oversized clipboard offer rejected cleanly
+        big = NH.cmd_read_zt_clipboard(
+            argv_override=[sys.executable, "-c", "print('A' * 4000)"],
+            timeout=1.5,
+            max_bytes=256,
+        )
+        self.assertFalse(big["ok"])
+        self.assertIn("size limit", big["error"].lower())
+
+        # 2. Stalled clipboard offer times out within deadline
+        stalled = NH.cmd_read_zt_clipboard(
+            argv_override=[sys.executable, "-c", "import time; time.sleep(2)"],
+            timeout=0.35,
+            max_bytes=256,
+        )
+        self.assertFalse(stalled["ok"])
+        self.assertIn("timed out", stalled["error"].lower())
+
+        # 3. Non-token text rejected before reaching QML
+        bad = NH.cmd_read_zt_clipboard(
+            argv_override=[sys.executable, "-c", "print('not a token!')"],
+            timeout=1.5,
+            max_bytes=256,
+        )
+        self.assertFalse(bad["ok"])
+
+        # 4. Valid ZeroTier token succeeds
+        tok = "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        good = NH.cmd_read_zt_clipboard(
+            argv_override=[sys.executable, "-c", f"print('{tok}')"],
+            timeout=1.5,
+            max_bytes=256,
+        )
+        self.assertTrue(good["ok"], good)
+        self.assertEqual(good["token"], tok)
+
 
 if __name__ == "__main__":
     unittest.main()
