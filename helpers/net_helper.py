@@ -16,6 +16,7 @@ import ipaddress
 import json
 import os
 import re
+import selectors
 import shutil
 import socket
 import stat
@@ -77,18 +78,75 @@ def build_wol_packet(mac: str) -> bytes:
     return b"\xff" * 6 + raw * 16
 
 
-def _run_cmd(argv: list[str], timeout: float = 2.5) -> tuple[int, str]:
+def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
     try:
-        res = subprocess.run(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=max(0.4, float(timeout)),
-            check=False,
-        )
-        return res.returncode, res.stdout[:524288].decode("utf-8", errors="replace")
-    except (subprocess.SubprocessError, OSError):
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _run_cmd(argv: list[str], timeout: float = 2.5, max_bytes: int = 524288) -> tuple[int, str]:
+    """Stream stdout with strict byte cap and wall-clock deadline; terminate & reap on overflow/timeout."""
+    try:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
         return 1, ""
+    assert proc.stdout is not None
+    sel = selectors.DefaultSelector()
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    sel.register(fd, selectors.EVENT_READ)
+    chunks: list[bytes] = []
+    total = 0
+    deadline = time.monotonic() + max(0.3, float(timeout))
+    try:
+        while sel.get_map():
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _terminate_and_reap(proc)
+                return 124, ""
+            events = sel.select(timeout=min(0.2, rem))
+            if not events:
+                if proc.poll() is not None:
+                    events = sel.select(timeout=0)
+                    if not events:
+                        break
+                else:
+                    continue
+            for key, _ in events:
+                try:
+                    part = os.read(key.fileobj, 16384)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    part = b""
+                if not part:
+                    sel.unregister(key.fileobj)
+                    continue
+                if total + len(part) > max_bytes:
+                    _terminate_and_reap(proc)
+                    return 122, ""
+                chunks.append(part)
+                total += len(part)
+        rem = max(0.2, deadline - time.monotonic())
+        try:
+            rc = proc.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            _terminate_and_reap(proc)
+            return 124, ""
+        return rc, b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        sel.close()
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if proc.poll() is None:
+            _terminate_and_reap(proc)
 
 
 def _read_etc_hosts(path: str = "/etc/hosts") -> dict[str, str]:
@@ -394,19 +452,20 @@ def probe_tcp_rtt_ms(ip: str, ports: tuple[int, ...] = (22, 443, 80, 53), timeou
 
 
 def _read_wol_devices(wol_path: str = WOL_PATH) -> list[dict[str, Any]]:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(wol_path, flags)
     except OSError:
         return []
     try:
         st = os.fstat(fd)
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_uid != os.getuid()
-            or (st.st_mode & 0o077) != 0
-            or st.st_size > 32768
-        ):
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 32768:
+            return []
+        if (st.st_mode & 0o077) != 0:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
             return []
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             fd = -1
