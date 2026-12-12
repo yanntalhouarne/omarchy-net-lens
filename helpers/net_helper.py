@@ -1258,20 +1258,10 @@ def cmd_clear_zt_token(token_path: str = ZT_TOKEN_PATH) -> dict[str, Any]:
     except FileNotFoundError:
         return {"ok": True, "ztTokenConfigured": False}
     except OSError as exc:
-        # Best-effort wipe if unlink failed, while still reporting deletion failure
-        try:
-            fd = os.open(token_path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        except OSError:
-            pass
-        still_readable = bool(_read_zt_token(token_path))
         return {
             "ok": False,
             "error": f"Could not delete ZeroTier token: {clean_text(str(exc), 120)}",
-            "ztTokenConfigured": still_readable,
+            "ztTokenConfigured": bool(_read_zt_token(token_path)),
         }
     return {"ok": True, "ztTokenConfigured": False}
 
