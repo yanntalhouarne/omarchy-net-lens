@@ -33,6 +33,9 @@ BarWidget {
   property bool loadingSnapshot: false
   property bool probingLatency: false
   property bool wakingDevice: false
+  property bool ztTokenConfigured: false
+  property bool savingZtToken: false
+  property string pastedZtToken: ""
   property string lastError: ""
   property string toastText: ""
   property bool toastIsError: false
@@ -149,6 +152,11 @@ BarWidget {
       saveWolProc.stdinEnabled = false
       saveWolProc.running = false
     }
+    if (saveZtProc.running) {
+      saveZtProc.payload = ""
+      saveZtProc.stdinEnabled = false
+      saveZtProc.running = false
+    }
     lastError = ""
     saveWolProc.buf = ""
     saveWolProc.payload = JSON.stringify({
@@ -172,6 +180,44 @@ BarWidget {
     rmWolProc.devName = String(devName || devId)
     rmWolProc.command = ["python3", "-B", helperPath, "remove-wol", "--id", String(devId)]
     rmWolProc.running = true
+  }
+
+  function pasteZtToken() {
+    if (demoMode || pasteZtProc.running) return
+    pasteZtProc.buf = ""
+    pasteZtProc.command = ["wl-paste", "--no-newline"]
+    pasteZtProc.running = true
+  }
+
+  function saveZtToken(rawTok) {
+    var tok = String(rawTok || "").trim()
+    if (!tok) {
+      lastError = strings.t("error.invalidZtToken")
+      return
+    }
+    if (demoMode) {
+      _showToast(strings.t("toast.ztSaved"), false)
+      return
+    }
+    if (saveZtProc.running) {
+      saveZtProc.payload = ""
+      saveZtProc.stdinEnabled = false
+      saveZtProc.running = false
+    }
+    savingZtToken = true
+    lastError = ""
+    saveZtProc.buf = ""
+    saveZtProc.payload = tok
+    saveZtProc.stdinEnabled = true
+    saveZtProc.command = ["python3", "-B", helperPath, "save-zt-token"]
+    saveZtProc.running = true
+  }
+
+  function clearZtToken() {
+    if (demoMode || clearZtProc.running) return
+    clearZtProc.buf = ""
+    clearZtProc.command = ["python3", "-B", helperPath, "clear-zt-token"]
+    clearZtProc.running = true
   }
 
   function copyValue(text) {
@@ -204,6 +250,11 @@ BarWidget {
       saveWolProc.payload = ""
       saveWolProc.stdinEnabled = false
       saveWolProc.running = false
+    }
+    if (saveZtProc.running) {
+      saveZtProc.payload = ""
+      saveZtProc.stdinEnabled = false
+      saveZtProc.running = false
     }
     if (wlCopyProc.running) {
       wlCopyProc.payload = ""
@@ -263,7 +314,8 @@ BarWidget {
         root.lanNeighborsList = d.lanNeighbors || []
         if (d.probes && d.probes.length > 0) root.probesList = d.probes
         if (d.summary) root.summaryInfo = d.summary
-        root.lastError = ""
+        root.ztTokenConfigured = Boolean(d.ztTokenConfigured)
+        root.lastError = String(d.ztError || "")
       } catch (e) {}
     }
   }
@@ -328,6 +380,61 @@ BarWidget {
           root.refreshSnapshot(false)
         }
       } catch (e) {}
+    }
+  }
+
+  Process {
+    id: pasteZtProc
+    property string buf: ""
+    stdout: SplitParser { onRead: function(line) { pasteZtProc.buf += line } }
+    onExited: function() {
+      var val = String(pasteZtProc.buf || "").trim()
+      if (val) {
+        root.pastedZtToken = ""
+        root.pastedZtToken = val
+      }
+    }
+  }
+
+  Process {
+    id: saveZtProc
+    property string buf: ""
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled && payload) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    stdout: SplitParser { onRead: function(line) { saveZtProc.buf += line } }
+    onExited: function() {
+      root.savingZtToken = false
+      try {
+        var d = JSON.parse(saveZtProc.buf || "{}")
+        if (d && d.ok) {
+          root.ztTokenConfigured = true
+          root.lastError = ""
+          root._showToast(strings.t("toast.ztSaved"), false)
+          panel.onZtTokenSaved()
+          root.refreshSnapshot(true)
+        } else {
+          root.lastError = (d && d.error) ? String(d.error) : strings.t("error.requestFailed")
+        }
+      } catch (e) {
+        root.lastError = strings.t("error.requestFailed")
+      }
+    }
+  }
+
+  Process {
+    id: clearZtProc
+    property string buf: ""
+    stdout: SplitParser { onRead: function(line) { clearZtProc.buf += line } }
+    onExited: function() {
+      root.ztTokenConfigured = false
+      root._showToast(strings.t("toast.ztCleared"), false)
+      root.refreshSnapshot(false)
     }
   }
 
@@ -437,6 +544,9 @@ BarWidget {
       loadingSnapshot: root.loadingSnapshot
       probingLatency: root.probingLatency
       wakingDevice: root.wakingDevice
+      ztTokenConfigured: root.ztTokenConfigured
+      savingZtToken: root.savingZtToken
+      pastedZtToken: root.pastedZtToken
       lastError: root.lastError
       toastText: root.toastText
       toastIsError: root.toastIsError
@@ -448,6 +558,9 @@ BarWidget {
       onWakeRequested: function(dev) { root.sendWake(dev) }
       onSaveWolRequested: function(nm, mc, ip) { root.saveWolDevice(nm, mc, ip) }
       onRemoveWolRequested: function(id, nm) { root.removeWolDevice(id, nm) }
+      onPasteZtTokenRequested: root.pasteZtToken()
+      onSaveZtTokenRequested: function(tok) { root.saveZtToken(tok) }
+      onClearZtTokenRequested: root.clearZtToken()
       onCopyRequested: function(txt) { root.copyValue(txt) }
     }
   }

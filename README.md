@@ -7,7 +7,7 @@ A native, unprivileged network cockpit for `omarchy-shell` that unifies **ZeroTi
 ## Features
 
 - **Unified Bar Badge** — custom monochrome constellation emblem with active mesh pill (`ZT 5`, `ZT+TS 5`, or `LAN`) and automatic amber/red link indicators.
-- **Multi-Mesh VPN View** — auto-discovers ZeroTier (`zt*`), Tailscale/Headscale, NetBird, and WireGuard interfaces alongside local mesh IPs (1-click copy via `wl-copy` stdin) and online peers with live ms latency pills.
+- **Multi-Mesh VPN View & Hostnames** — auto-discovers ZeroTier (`zt*`), Tailscale/Headscale, NetBird, and WireGuard interfaces alongside local mesh IPs (1-click copy via `wl-copy` stdin) and online peers with live hostnames (resolved from `/etc/hosts`, `~/.ssh/config`, saved Wake-on-LAN labels, local mDNS via `avahi-browse`, reverse DNS, plus an optional ZeroTier Central API token) and ms latency pills.
 - **1-Click Wake-on-LAN** — discovers LAN neighbors with MAC addresses from kernel neighbor tables so you can save homelab machines in one click and transmit pure-UDP magic packets without external tools.
 - **Interfaces & DNS Telemetry** — displays active Wi-Fi, Ethernet, and VPN interfaces with IPv4/IPv6 copy, MAC address, live RX/TX byte counters, default gateway, and DNS resolvers.
 - **Live Latency Diagnostics** — measures round-trip latency to your default gateway, configured non-loopback DNS resolvers, and active mesh peers using bounded non-privileged probes with color-coded bars. Public DNS fallback probes (Cloudflare `1.1.1.1` / Google `8.8.8.8`) are **off by default** and require explicit opt-in from the Latency tab or plugin settings.
@@ -44,8 +44,8 @@ rm -rf ~/.config/omarchy/net-lens
 
 ## Security & Privacy
 
-- **Zero credentials or elevated privileges** — completely unprivileged, stores zero tokens or passwords, and never mutates network configuration.
-- **Hardened local storage** — `~/.config/omarchy/net-lens/wol.json` is read with `O_NOFOLLOW` + uid/mode `0600` validation and written atomically via `tempfile.mkstemp`.
+- **Unprivileged & opt-in external queries** — requires zero elevated privileges and never mutates network configuration. Both public DNS fallback probes and ZeroTier Central member-name lookups (`api.zerotier.com`) are strictly **off by default** and require explicit user opt-in.
+- **Hardened local storage** — `~/.config/omarchy/net-lens/wol.json` and the optional `zerotier.token` are read with `O_NOFOLLOW | O_NONBLOCK` + uid/mode `0600` verification (auto-tightening permissive legacy files) and written atomically via `tempfile.mkstemp`. ZeroTier API requests refuse redirects and enforce strict TLS + wall-clock deadlines.
 - **Bounded probes & safe UI** — every subprocess and socket probe enforces strict deadlines plus a `BarWidget.qml` watchdog timer; all dynamic strings render through `Text.PlainText` with neutralized tooltips and stdin-only clipboard copies.
 
 ## License

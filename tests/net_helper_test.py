@@ -114,6 +114,52 @@ class NetHelperTest(unittest.TestCase):
         configured_ips = [t[1] for t in configured_targets]
         self.assertEqual(configured_ips, ["10.0.0.1", "10.0.0.53"])
 
+    def test_hostname_resolvers_and_private_zt_token_storage(self) -> None:
+        ssh_cfg = "Host pve-condo\n  HostName 10.243.223.105\nHost *\n  User yann\nHost hermes\n  HostName 10.0.0.30\n"
+        self.assertEqual(NH.parse_ssh_config_hosts(ssh_cfg), {"10.243.223.105": "pve-condo", "10.0.0.30": "hermes"})
+
+        avahi_out = "\n".join([
+            "=;wlP4p1s0;IPv4;truenas;_ssh._tcp;local;truenas.local;10.243.232.9;22;",
+            "=;wlP4p1s0;IPv4;junk;_hap._tcp;local;0238939C34110000.local;10.0.0.118;80;",
+            "=;wlP4p1s0;IPv4;tv;_airplay._tcp;local;LGwebOSTV.local;10.0.0.244;7000;",
+        ])
+        self.assertEqual(NH.parse_avahi_browse_hosts(avahi_out), {"10.243.232.9": "truenas", "10.0.0.244": "LGwebOSTV"})
+
+        ip_names, ip_nets, online = NH.parse_zt_central_members(
+            [{"id": "a1b2c3d4e5f60708", "config": {"name": "homelab"}}],
+            {"a1b2c3d4e5f60708": [
+                {"name": "pve-home", "online": True, "config": {"authorized": True, "ipAssignments": ["10.243.104.185"]}},
+                {"name": "laptop", "online": True, "config": {"authorized": True, "ipAssignments": ["10.243.219.151"]}},
+                {"name": "unauth", "online": True, "config": {"authorized": False, "ipAssignments": ["10.243.99.99"]}},
+            ]},
+            {"10.243.219.151"},
+        )
+        self.assertEqual(ip_names["10.243.104.185"], "pve-home")
+        self.assertEqual(ip_nets["10.243.104.185"], "homelab")
+        self.assertEqual([m["name"] for m in online], ["pve-home"])
+
+        with tempfile.TemporaryDirectory() as td:
+            tpath = os.path.join(td, "zerotier.token")
+            tok = "AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+            res = NH.cmd_save_zt_token(tok, token_path=tpath, verify=False)
+            self.assertTrue(res["ok"])
+            self.assertEqual(stat.S_IMODE(os.stat(tpath).st_mode), 0o600)
+            self.assertEqual(NH._read_zt_token(tpath), tok)
+
+            # Permissive legacy file is immediately tightened to 0600 AND refused for reuse
+            os.chmod(tpath, 0o644)
+            self.assertEqual(NH._read_zt_token(tpath), "")
+            self.assertEqual(stat.S_IMODE(os.stat(tpath).st_mode), 0o600)
+
+            # FIFO must never block reader (O_NONBLOCK)
+            fifo = os.path.join(td, "tok.fifo")
+            os.mkfifo(fifo, 0o600)
+            self.assertEqual(NH._read_zt_token(fifo), "")
+
+            clr = NH.cmd_clear_zt_token(tpath)
+            self.assertTrue(clr["ok"])
+            self.assertFalse(os.path.exists(tpath))
+
 
 if __name__ == "__main__":
     unittest.main()

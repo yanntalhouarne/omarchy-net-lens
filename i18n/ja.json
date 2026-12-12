@@ -67,5 +67,13 @@
   "toast.wolRemoved": "%1 を削除しました",
 
   "error.requestFailed": "ネットワーク情報の更新が失敗またはタイムアウトしました",
-  "error.invalidMac": "有効な MAC アドレスを入力してください (AA:BB:CC:DD:EE:FF)"
+  "error.invalidMac": "有効な MAC アドレスを入力してください (AA:BB:CC:DD:EE:FF)",
+  "action.paste": "貼付",
+  "meshes.ztNames": "ZT API",
+  "meshes.ztNamesOn": "ZT API ✓",
+  "meshes.ztTokenHint": "任意: ZeroTier Central API トークン (my.zerotier.com) を貼り付けると ZeroTier ホスト名を表示します (0600 保存・既定オフ)。",
+  "meshes.ztTokenPlaceholder": "ZeroTier Central API トークン…",
+  "toast.ztSaved": "ZeroTier API トークンを保存しました",
+  "toast.ztCleared": "ZeroTier API トークンを削除しました",
+  "error.invalidZtToken": "有効な ZeroTier Central API トークンを入力してください"
 }

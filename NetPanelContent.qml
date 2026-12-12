@@ -26,12 +26,16 @@ Item {
   property bool loadingSnapshot: false
   property bool probingLatency: false
   property bool wakingDevice: false
+  property bool ztTokenConfigured: false
+  property bool savingZtToken: false
+  property string pastedZtToken: ""
   property string lastError: ""
   property string toastText: ""
   property bool toastIsError: false
 
   // Local state
   property bool showAddWol: false
+  property bool showZtTokenBox: false
   property string armedKey: ""
 
   signal tabSelected(string tab)
@@ -41,6 +45,9 @@ Item {
   signal wakeRequested(var device)
   signal saveWolRequested(string nameVal, string macVal, string ipVal)
   signal removeWolRequested(string devId, string devName)
+  signal pasteZtTokenRequested()
+  signal saveZtTokenRequested(string tokenVal)
+  signal clearZtTokenRequested()
   signal copyRequested(string text)
 
   implicitWidth: Style.space(544)
@@ -95,6 +102,15 @@ Item {
     wolIpInput.text = ""
   }
 
+  function onZtTokenSaved() {
+    showZtTokenBox = false
+    ztTokenInput.text = ""
+  }
+
+  onPastedZtTokenChanged: {
+    if (pastedZtToken) ztTokenInput.text = pastedZtToken
+  }
+
   Timer {
     id: armTimer
     interval: 4500
@@ -114,7 +130,9 @@ Item {
     focus: true
     Keys.onPressed: function(event) {
       if (event.key === Qt.Key_Escape) {
-        if (popup.showAddWol) {
+        if (popup.showZtTokenBox) {
+          popup.showZtTokenBox = false
+        } else if (popup.showAddWol) {
           popup.showAddWol = false
         } else if (popup.armedKey) {
           popup.armedKey = ""
@@ -124,7 +142,7 @@ Item {
         event.accepted = true
         return
       }
-      if (wolNameInput.activeFocus || wolMacInput.activeFocus || wolIpInput.activeFocus) return
+      if (wolNameInput.activeFocus || wolMacInput.activeFocus || wolIpInput.activeFocus || ztTokenInput.activeFocus) return
       if (event.key === Qt.Key_R) {
         popup.refreshRequested(true)
         event.accepted = true
@@ -303,6 +321,108 @@ Item {
       width: parent.width
       spacing: Style.space(6)
 
+      // Inline opt-in ZeroTier Central API token card (resolves ZeroTier member hostnames)
+      Rectangle {
+        visible: popup.showZtTokenBox
+        width: parent.width
+        implicitHeight: ztTokCol.implicitHeight + Style.space(14)
+        radius: popup._cardRadius()
+        color: Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.08)
+        border.width: Style.spacing.hairline
+        border.color: Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.40)
+
+        Column {
+          id: ztTokCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(8)
+          spacing: Style.space(6)
+
+          PlainText {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            text: strings.t("meshes.ztTokenHint")
+            color: popup.muted
+            font.family: Style.font.family
+            font.pixelSize: Math.max(9, Style.font.caption - 1)
+          }
+
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(6)
+
+            Rectangle {
+              Layout.fillWidth: true
+              implicitHeight: Style.space(26)
+              radius: Style.space(4)
+              color: popup.inputBg
+              border.width: Style.spacing.hairline
+              border.color: ztTokenInput.activeFocus ? popup.accent : popup.cardBorder
+
+              TextInput {
+                id: ztTokenInput
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(7)
+                anchors.rightMargin: Style.space(7)
+                verticalAlignment: TextInput.AlignVCenter
+                echoMode: TextInput.Password
+                color: popup.fg
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                clip: true
+                onAccepted: if (!popup.savingZtToken) popup.saveZtTokenRequested(text)
+                PlainText {
+                  visible: ztTokenInput.text.length === 0
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: strings.t("meshes.ztTokenPlaceholder")
+                  color: popup.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                }
+              }
+            }
+
+            Button {
+              text: strings.t("action.paste")
+              fontSize: Math.max(9, Style.font.caption - 1)
+              bordered: true
+              horizontalPadding: Style.space(7)
+              verticalPadding: Style.space(2)
+              foreground: popup.fg
+              accent: popup.accent
+              onClicked: popup.pasteZtTokenRequested()
+            }
+
+            Button {
+              text: popup.savingZtToken ? "…" : strings.t("action.save")
+              fontSize: Math.max(9, Style.font.caption - 1)
+              bordered: true
+              horizontalPadding: Style.space(8)
+              verticalPadding: Style.space(2)
+              foreground: popup.accent
+              accent: popup.accent
+              onClicked: if (!popup.savingZtToken) popup.saveZtTokenRequested(ztTokenInput.text)
+            }
+
+            Button {
+              visible: popup.ztTokenConfigured
+              text: strings.t("action.remove")
+              fontSize: Math.max(9, Style.font.caption - 1)
+              bordered: true
+              horizontalPadding: Style.space(7)
+              verticalPadding: Style.space(2)
+              foreground: popup.critCol
+              accent: popup.critCol
+              onClicked: {
+                popup.showZtTokenBox = false
+                popup.clearZtTokenRequested()
+              }
+            }
+          }
+        }
+      }
+
       Rectangle {
         width: parent.width
         implicitHeight: Math.min(Style.space(356), Math.max(Style.space(120), meshCol.implicitHeight + Style.space(14)))
@@ -402,6 +522,22 @@ Item {
                       font.family: Style.font.family
                       font.pixelSize: Math.max(9, Style.font.caption - 1)
                       Layout.fillWidth: true
+                    }
+
+                    // Opt-in ZeroTier Central member-name API toggle
+                    Button {
+                      visible: mCard.modelData.kind === "zerotier"
+                      text: popup.ztTokenConfigured ? strings.t("meshes.ztNamesOn") : strings.t("meshes.ztNames")
+                      fontSize: Math.max(9, Style.font.caption - 1)
+                      bordered: true
+                      horizontalPadding: Style.space(6)
+                      verticalPadding: Style.space(1)
+                      foreground: popup.ztTokenConfigured ? popup.accent : popup.muted
+                      accent: popup.accent
+                      onClicked: {
+                        popup.showZtTokenBox = !popup.showZtTokenBox
+                        if (popup.showZtTokenBox) Qt.callLater(function() { ztTokenInput.forceActiveFocus() })
+                      }
                     }
 
                     // Clickable local mesh IP badge
@@ -716,7 +852,9 @@ Item {
                     PlainText {
                       id: nbTxt
                       anchors.centerIn: parent
-                      text: nbChip.modelData.name
+                      text: (nbChip.modelData.name && nbChip.modelData.name !== nbChip.modelData.ip)
+                        ? (nbChip.modelData.name + " · " + nbChip.modelData.ip)
+                        : nbChip.modelData.ip
                       color: popup.fg
                       font.family: Style.font.family
                       font.pixelSize: Math.max(9, Style.font.caption - 1)

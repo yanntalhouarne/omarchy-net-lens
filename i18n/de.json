@@ -67,5 +67,13 @@
   "toast.wolRemoved": "%1 entfernt",
 
   "error.requestFailed": "Netzwerkaktualisierung fehlgeschlagen",
-  "error.invalidMac": "Gültige MAC-Adresse eingeben (AA:BB:CC:DD:EE:FF)"
+  "error.invalidMac": "Gültige MAC-Adresse eingeben (AA:BB:CC:DD:EE:FF)",
+  "action.paste": "Einfügen",
+  "meshes.ztNames": "ZT API",
+  "meshes.ztNamesOn": "ZT API ✓",
+  "meshes.ztTokenHint": "Optional: ZeroTier-Central-API-Token (my.zerotier.com) einfügen, um ZeroTier-Hostnamen anzuzeigen. Privat gespeichert (0600); standardmäßig aus.",
+  "meshes.ztTokenPlaceholder": "ZeroTier Central API-Token…",
+  "toast.ztSaved": "ZeroTier API-Token gespeichert",
+  "toast.ztCleared": "ZeroTier API-Token entfernt",
+  "error.invalidZtToken": "Gültiges ZeroTier Central API-Token eingeben"
 }

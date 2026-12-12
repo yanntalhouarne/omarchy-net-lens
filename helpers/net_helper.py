@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import errno
+import http.client
 import ipaddress
 import json
 import os
@@ -19,6 +20,7 @@ import re
 import selectors
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -28,6 +30,9 @@ from typing import Any
 
 CONFIG_DIR = os.path.expanduser("~/.config/omarchy/net-lens")
 WOL_PATH = os.path.join(CONFIG_DIR, "wol.json")
+ZT_TOKEN_PATH = os.path.join(CONFIG_DIR, "zerotier.token")
+ZT_API_HOST = "api.zerotier.com"
+MAX_ZT_RESPONSE_BYTES = 1024 * 1024
 
 MAX_WOL_DEVICES = 24
 MAX_PEERS_PER_MESH = 32
@@ -36,6 +41,9 @@ PROBE_TOTAL_DEADLINE_SEC = 3.2
 
 MAC_RE = re.compile(r"^([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})$")
 DEV_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+ZT_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{20,128}$")
+ZT_NETID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+UUID_OR_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{12,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{13,})$")
 IFACE_SKIP_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "podman", "cni-", "flannel", "cali")
 
 
@@ -166,6 +174,338 @@ def _read_etc_hosts(path: str = "/etc/hosts") -> dict[str, str]:
     except OSError:
         pass
     return out
+
+
+def parse_ssh_config_hosts(text: str) -> dict[str, str]:
+    """Map IPv4 HostName entries in ~/.ssh/config back to their human-readable Host alias."""
+    out: dict[str, str] = {}
+    cur_aliases: list[str] = []
+    for raw_line in (text or "").splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2:
+            continue
+        key = parts[0].lower()
+        val = parts[1].strip()
+        if key == "host":
+            cur_aliases = [
+                clean_text(tok, 48)
+                for tok in val.split()
+                if tok and "*" not in tok and "?" not in tok and not tok.startswith("!")
+            ]
+        elif key == "hostname" and cur_aliases:
+            ip = normalize_ipv4(val)
+            if ip and ip not in out:
+                out[ip] = cur_aliases[0]
+    return out
+
+
+def _read_ssh_config_hosts(path: str | None = None) -> dict[str, str]:
+    target = path or os.path.expanduser("~/.ssh/config")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 131072:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+            fd = -1
+            return parse_ssh_config_hosts(fh.read(131072))
+    except OSError:
+        return {}
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _is_friendly_hostname(raw: str) -> bool:
+    s = (raw or "").strip()
+    if not s or len(s) < 2 or len(s) > 48 or s.startswith("_"):
+        return False
+    if normalize_ipv4(s):
+        return False
+    if UUID_OR_HEX_RE.match(s):
+        return False
+    return True
+
+
+def parse_avahi_browse_hosts(text: str) -> dict[str, str]:
+    """Extract clean IPv4 -> short hostname mappings from `avahi-browse -a -r -p -t`."""
+    out: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        if not line.startswith("="):
+            continue
+        parts = line.split(";")
+        if len(parts) < 8 or parts[2] != "IPv4":
+            continue
+        ip = normalize_ipv4(parts[7])
+        if not ip:
+            continue
+        host = parts[6].strip()
+        if host.lower().endswith(".local"):
+            host = host[:-6]
+        host = clean_text(host, 48)
+        if _is_friendly_hostname(host) and ip not in out:
+            out[ip] = host
+    return out
+
+
+def _discover_mdns_hosts() -> dict[str, str]:
+    avahi_bin = shutil.which("avahi-browse")
+    if not avahi_bin:
+        return {}
+    rc, out = _run_cmd([avahi_bin, "-a", "-r", "-p", "-t"], timeout=1.5, max_bytes=262144)
+    if rc != 0 or not out:
+        return {}
+    return parse_avahi_browse_hosts(out)
+
+
+def _reverse_dns_hosts(ips: list[str], timeout: float = 0.8) -> dict[str, str]:
+    """Bounded parallel reverse-DNS / NSS lookup for private IPs lacking a known hostname."""
+    targets = [ip for ip in ips if normalize_ipv4(ip)][:16]
+    if not targets:
+        return {}
+
+    def lookup(ip: str) -> tuple[str, str]:
+        try:
+            host, _, _ = socket.gethostbyaddr(ip)
+            short = clean_text(str(host or "").split(".", 1)[0], 48)
+            if _is_friendly_hostname(short):
+                return ip, short
+        except OSError:
+            pass
+        return ip, ""
+
+    out: dict[str, str] = {}
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(targets), 6))
+    futs = [ex.submit(lookup, ip) for ip in targets]
+    done, _ = concurrent.futures.wait(futs, timeout=timeout)
+    for fut in done:
+        try:
+            ip, name = fut.result()
+            if name:
+                out[ip] = name
+        except Exception:
+            pass
+    ex.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
+def _read_zt_token(token_path: str = ZT_TOKEN_PATH) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(token_path, flags)
+    except OSError:
+        return ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
+            return ""
+        if (st.st_mode & 0o077) != 0:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            return ""
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            tok = fh.read(256).strip()
+            return tok if ZT_TOKEN_RE.match(tok) else ""
+    except OSError:
+        return ""
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _write_zt_token(token: str, token_path: str = ZT_TOKEN_PATH) -> None:
+    parent = os.path.dirname(token_path) or "."
+    if os.path.islink(parent):
+        raise OSError("Refusing to write token into a symlinked directory.")
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    pst = os.lstat(parent)
+    if not stat.S_ISDIR(pst.st_mode) or pst.st_uid != os.getuid():
+        raise OSError("Refusing to write token into an untrusted directory.")
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=".zt-tok-", suffix=".tmp", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (token + "\n").encode("utf-8"))
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, token_path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _zt_api_get_json(path: str, token: str, timeout: float = 4.0) -> tuple[Any, str]:
+    """Fixed HTTPS GET against api.zerotier.com with strict TLS, no redirects, and total deadline."""
+    if not path.startswith("/api/v1/"):
+        return None, "Invalid ZeroTier API path."
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    conn: http.client.HTTPSConnection | None = None
+    try:
+        ctx = ssl.create_default_context()
+        rem = max(0.2, deadline - time.monotonic())
+        conn = http.client.HTTPSConnection(ZT_API_HOST, 443, timeout=rem, context=ctx)
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(max(0.05, deadline - time.monotonic()))
+        conn.request(
+            "GET",
+            path,
+            headers={
+                "Authorization": f"token {token}",
+                "Accept": "application/json",
+                "User-Agent": "NetLens/1.0",
+            },
+        )
+        if conn.sock is not None:
+            conn.sock.settimeout(max(0.05, deadline - time.monotonic()))
+        resp = conn.getresponse()
+        if resp.status in (301, 302, 303, 307, 308):
+            return None, "ZeroTier API redirect refused for token safety."
+        if resp.status in (401, 403):
+            return None, "ZeroTier API token rejected (check my.zerotier.com)."
+        if resp.status < 200 or resp.status >= 300:
+            return None, f"ZeroTier API HTTP {resp.status}."
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None, "ZeroTier API request timed out."
+            if conn.sock is not None:
+                conn.sock.settimeout(max(0.05, rem))
+            want = min(16384, MAX_ZT_RESPONSE_BYTES + 1 - total)
+            part = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
+            if not part:
+                break
+            total += len(part)
+            if total > MAX_ZT_RESPONSE_BYTES:
+                return None, "ZeroTier API response exceeded size limit."
+            chunks.append(part)
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace")), ""
+    except (socket.timeout, TimeoutError):
+        return None, "ZeroTier API request timed out."
+    except (OSError, http.client.HTTPException):
+        return None, "Could not reach api.zerotier.com."
+    except ValueError:
+        return None, "Invalid JSON from ZeroTier API."
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def parse_zt_central_members(
+    networks: list[Any],
+    members_by_net: dict[str, list[Any]],
+    self_ips: set[str],
+    now_ms: int | None = None,
+) -> tuple[dict[str, str], dict[str, str], list[dict[str, Any]]]:
+    """
+    Extract (ip_to_name, ip_to_netname, online_members) from ZeroTier Central API data.
+    Only authorized members are included; online status checks `online` or recent `lastOnline`.
+    """
+    ip_names: dict[str, str] = {}
+    ip_netnames: dict[str, str] = {}
+    online_members: list[dict[str, Any]] = []
+    ref_ms = int(time.time() * 1000) if now_ms is None else now_ms
+
+    net_names: dict[str, str] = {}
+    for net in networks or []:
+        if not isinstance(net, dict):
+            continue
+        nid = str(net.get("id") or "").strip()
+        cfg = net.get("config") if isinstance(net.get("config"), dict) else {}
+        nname = clean_text(cfg.get("name") or nid, 40)
+        if nid:
+            net_names[nid] = nname
+
+    for nid, members in (members_by_net or {}).items():
+        nname = net_names.get(nid, nid)
+        for m in members or []:
+            if not isinstance(m, dict):
+                continue
+            cfg = m.get("config") if isinstance(m.get("config"), dict) else {}
+            if not cfg.get("authorized", False):
+                continue
+            mname = clean_text(m.get("name") or "", 48)
+            is_online = bool(m.get("online", False))
+            last_online = int(m.get("lastOnline") or 0)
+            clock_ms = int(m.get("clock") or ref_ms)
+            if not is_online and last_online > 0 and (clock_ms - last_online) <= 180_000:
+                is_online = True
+            for raw_ip in cfg.get("ipAssignments") or []:
+                ip = normalize_ipv4(raw_ip)
+                if not ip:
+                    continue
+                ip_netnames[ip] = nname
+                if mname:
+                    ip_names[ip] = mname
+                if is_online and ip not in self_ips:
+                    online_members.append({
+                        "name": mname or ip,
+                        "ip": ip,
+                        "mac": "",
+                        "online": True,
+                        "latencyMs": -1,
+                    })
+    return ip_names, ip_netnames, online_members
+
+
+def _fetch_zt_central_directory(token: str, self_ips: set[str]) -> tuple[dict[str, str], dict[str, str], list[dict[str, Any]], str]:
+    nets, err = _zt_api_get_json("/api/v1/network", token, timeout=3.5)
+    if err or not isinstance(nets, list):
+        return {}, {}, [], err
+    net_ids = [
+        str(n.get("id") or "").strip()
+        for n in nets[:4]
+        if isinstance(n, dict) and ZT_NETID_RE.match(str(n.get("id") or "").strip())
+    ]
+    members_by_net: dict[str, list[Any]] = {}
+    if net_ids:
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(net_ids), 4))
+        fmap = {ex.submit(_zt_api_get_json, f"/api/v1/network/{nid}/member", token, 3.5): nid for nid in net_ids}
+        done, _ = concurrent.futures.wait(fmap.keys(), timeout=4.0)
+        for fut in done:
+            nid = fmap[fut]
+            try:
+                data, merr = fut.result()
+                if not merr and isinstance(data, list):
+                    members_by_net[nid] = data
+            except Exception:
+                pass
+        ex.shutdown(wait=False, cancel_futures=True)
+    ip_names, ip_netnames, online_members = parse_zt_central_members(nets, members_by_net, self_ips)
+    return ip_names, ip_netnames, online_members, ""
 
 
 def parse_resolv_conf(text: str) -> list[str]:
@@ -584,15 +924,63 @@ def cmd_snapshot(
     probe: bool = False,
     allow_public_fallback: bool = False,
     wol_path: str = WOL_PATH,
+    zt_token_path: str = ZT_TOKEN_PATH,
 ) -> dict[str, Any]:
     ip_bin = shutil.which("ip")
     addr_json = _run_cmd([ip_bin, "-j", "addr", "show"], 1.5)[1] if ip_bin else "[]"
     route_json = _run_cmd([ip_bin, "-j", "route", "show"], 1.5)[1] if ip_bin else "[]"
     neigh_json = _run_cmd([ip_bin, "-j", "neigh", "show"], 1.5)[1] if ip_bin else "[]"
 
-    hosts_map = _read_etc_hosts()
+    wol_devices = _read_wol_devices(wol_path)
     interfaces, gateway, self_ips = parse_interfaces_and_routes(addr_json, route_json)
+
+    # Multi-source local hostname resolution (zero external requests by default):
+    # priority lowest -> highest: reverse-DNS < mDNS < ~/.ssh/config < /etc/hosts < saved WoL < opt-in ZeroTier API
+    hosts_map: dict[str, str] = {}
+    if probe:
+        for ip, name in _discover_mdns_hosts().items():
+            hosts_map[ip] = name
+    for ip, name in _read_ssh_config_hosts().items():
+        hosts_map[ip] = name
+    for ip, name in _read_etc_hosts().items():
+        hosts_map[ip] = name
+    for d in wol_devices:
+        if d.get("ip") and d.get("name") and d["name"] != d["ip"]:
+            hosts_map[d["ip"]] = d["name"]
+
+    zt_token = _read_zt_token(zt_token_path)
+    zt_ip_names: dict[str, str] = {}
+    zt_ip_netnames: dict[str, str] = {}
+    zt_online_members: list[dict[str, Any]] = []
+    zt_error = ""
+    has_zt_iface = any(i["kind"] == "zerotier" for i in interfaces)
+    if zt_token and has_zt_iface:
+        zt_ip_names, zt_ip_netnames, zt_online_members, zt_error = _fetch_zt_central_directory(zt_token, self_ips)
+        for ip, name in zt_ip_names.items():
+            hosts_map[ip] = name
+
     mesh_peers_by_dev, lan_neighbors = parse_neighbors(neigh_json, self_ips, hosts_map)
+
+    # Bounded local reverse-DNS lookup for any remaining unnamed peers/neighbors when popup is open
+    if probe:
+        unnamed = [
+            p["ip"]
+            for plist in mesh_peers_by_dev.values()
+            for p in plist
+            if p["name"] == p["ip"]
+        ] + [n["ip"] for n in lan_neighbors if n["name"] == n["ip"]]
+        if unnamed:
+            rdns = _reverse_dns_hosts(list(dict.fromkeys(unnamed)))
+            if rdns:
+                for ip, name in rdns.items():
+                    hosts_map.setdefault(ip, name)
+                for plist in mesh_peers_by_dev.values():
+                    for p in plist:
+                        if p["name"] == p["ip"] and p["ip"] in hosts_map:
+                            p["name"] = hosts_map[p["ip"]]
+                for n in lan_neighbors:
+                    if n["name"] == n["ip"] and n["ip"] in hosts_map:
+                        n["name"] = hosts_map[n["ip"]]
 
     try:
         with open("/etc/resolv.conf", "r", encoding="utf-8", errors="replace") as fh:
@@ -627,12 +1015,29 @@ def cmd_snapshot(
     for iface in interfaces:
         k = iface["kind"]
         if k == "zerotier":
-            peers = mesh_peers_by_dev.get(iface["name"], [])
+            peers_by_ip: dict[str, dict[str, Any]] = {}
+            for p in mesh_peers_by_dev.get(iface["name"], []):
+                peers_by_ip[p["ip"]] = dict(p)
+            # Merge online ZeroTier Central members belonging to this ZeroTier subnet/network
+            local_netname = zt_ip_netnames.get(iface["ipv4"], "")
+            for zm in zt_online_members:
+                zip_addr = zm["ip"]
+                if local_netname and zt_ip_netnames.get(zip_addr) and zt_ip_netnames.get(zip_addr) != local_netname:
+                    continue
+                if zip_addr in peers_by_ip:
+                    if zm["name"] and zm["name"] != zip_addr:
+                        peers_by_ip[zip_addr]["name"] = zm["name"]
+                    peers_by_ip[zip_addr]["online"] = True
+                else:
+                    peers_by_ip[zip_addr] = dict(zm)
+            peers = list(peers_by_ip.values())
+            peers.sort(key=lambda x: (0 if x["name"] != x["ip"] else 1, x["name"].lower(), x["ip"]))
+            mesh_label = f"ZeroTier ({local_netname})" if local_netname else f"ZeroTier ({iface['name']})"
             meshes.append({
                 "id": f"mesh-{iface['name']}",
                 "kind": "zerotier",
                 "code": "ZT",
-                "name": f"ZeroTier ({iface['name']})",
+                "name": mesh_label,
                 "iface": iface["name"],
                 "online": iface["up"] and bool(iface["ipv4"]),
                 "localIp": iface["ipv4"],
@@ -685,7 +1090,6 @@ def cmd_snapshot(
                 "peers": mesh_peers_by_dev.get(iface["name"], [])[:MAX_PEERS_PER_MESH],
             })
 
-    wol_devices = _read_wol_devices(wol_path)
     probes: list[dict[str, Any]] = []
 
     if probe:
@@ -732,6 +1136,8 @@ def cmd_snapshot(
 
     return {
         "ok": True,
+        "ztTokenConfigured": bool(zt_token),
+        "ztError": zt_error,
         "meshes": meshes,
         "interfaces": interfaces,
         "gateway": gateway,
@@ -830,6 +1236,30 @@ def cmd_remove_wol(dev_id: str, wol_path: str = WOL_PATH) -> dict[str, Any]:
     return {"ok": True, "removed": dev_id}
 
 
+def cmd_save_zt_token(raw_stdin: str, token_path: str = ZT_TOKEN_PATH, verify: bool = True) -> dict[str, Any]:
+    tok = str(raw_stdin or "").strip()
+    if not ZT_TOKEN_RE.match(tok):
+        return {"ok": False, "error": "Enter a valid ZeroTier Central API token (my.zerotier.com)."}
+    if verify:
+        nets, err = _zt_api_get_json("/api/v1/network", tok, timeout=4.0)
+        if err or not isinstance(nets, list):
+            return {"ok": False, "error": err or "ZeroTier API verification failed."}
+    try:
+        _write_zt_token(tok, token_path)
+    except OSError as exc:
+        return {"ok": False, "error": clean_text(str(exc), 140)}
+    return {"ok": True, "ztTokenConfigured": True}
+
+
+def cmd_clear_zt_token(token_path: str = ZT_TOKEN_PATH) -> dict[str, Any]:
+    try:
+        if os.path.exists(token_path):
+            os.unlink(token_path)
+    except OSError as exc:
+        return {"ok": False, "error": clean_text(str(exc), 120)}
+    return {"ok": True, "ztTokenConfigured": False}
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="net_helper.py", add_help=False)
     sub = parser.add_subparsers(dest="cmd")
@@ -846,6 +1276,9 @@ def main(argv: list[str]) -> int:
     p_rm = sub.add_parser("remove-wol")
     p_rm.add_argument("--id", required=True)
 
+    sub.add_parser("save-zt-token")
+    sub.add_parser("clear-zt-token")
+
     try:
         ns = parser.parse_args(argv)
     except SystemExit:
@@ -860,6 +1293,10 @@ def main(argv: list[str]) -> int:
         res = cmd_save_wol(sys.stdin.read(8192))
     elif ns.cmd == "remove-wol":
         res = cmd_remove_wol(ns.id)
+    elif ns.cmd == "save-zt-token":
+        res = cmd_save_zt_token(sys.stdin.read(512))
+    elif ns.cmd == "clear-zt-token":
+        res = cmd_clear_zt_token()
     else:
         res = {"ok": False, "error": "Unknown command."}
 

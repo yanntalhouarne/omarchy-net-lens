@@ -67,5 +67,13 @@
   "toast.wolRemoved": "Removed %1",
 
   "error.requestFailed": "Network refresh failed or timed out",
-  "error.invalidMac": "Enter a valid MAC address (AA:BB:CC:DD:EE:FF)"
+  "error.invalidMac": "Enter a valid MAC address (AA:BB:CC:DD:EE:FF)",
+  "action.paste": "Paste",
+  "meshes.ztNames": "ZT API",
+  "meshes.ztNamesOn": "ZT API ✓",
+  "meshes.ztTokenHint": "Optional: paste a ZeroTier Central API token (my.zerotier.com) to resolve ZeroTier member hostnames. Stored privately (0600); off by default.",
+  "meshes.ztTokenPlaceholder": "ZeroTier Central API token…",
+  "toast.ztSaved": "ZeroTier API token saved",
+  "toast.ztCleared": "ZeroTier API token removed",
+  "error.invalidZtToken": "Enter a valid ZeroTier Central API token"
 }

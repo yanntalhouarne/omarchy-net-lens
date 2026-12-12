@@ -67,5 +67,13 @@
   "toast.wolRemoved": "%1 supprimé",
 
   "error.requestFailed": "Échec ou délai dépassé lors de l'actualisation réseau",
-  "error.invalidMac": "Saisissez une adresse MAC valide (AA:BB:CC:DD:EE:FF)"
+  "error.invalidMac": "Saisissez une adresse MAC valide (AA:BB:CC:DD:EE:FF)",
+  "action.paste": "Coller",
+  "meshes.ztNames": "ZT API",
+  "meshes.ztNamesOn": "ZT API ✓",
+  "meshes.ztTokenHint": "Optionnel : collez un jeton API ZeroTier Central (my.zerotier.com) pour afficher les noms d'hôtes ZeroTier. Stocké en privé (0600) ; désactivé par défaut.",
+  "meshes.ztTokenPlaceholder": "Jeton API ZeroTier Central…",
+  "toast.ztSaved": "Jeton API ZeroTier enregistré",
+  "toast.ztCleared": "Jeton API ZeroTier supprimé",
+  "error.invalidZtToken": "Saisissez un jeton API ZeroTier Central valide"
 }

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.yanntalhouarne.net-lens",
   "name": "NetLens",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "Yann Talhouarne",
   "license": "MIT",
   "description": "Unified mesh VPN, LAN & Wake-on-LAN cockpit for Omarchy: ZeroTier, Tailscale, NetBird, WireGuard, live peer latency, interfaces & DNS, and 1-click Wake-on-LAN",
