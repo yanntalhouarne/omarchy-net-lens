@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.yanntalhouarne.net-lens",
+  "name": "NetLens",
+  "version": "1.0.0",
+  "author": "Yann Talhouarne",
+  "license": "MIT",
+  "description": "Unified mesh VPN, LAN & Wake-on-LAN cockpit for Omarchy: ZeroTier, Tailscale, NetBird, WireGuard, live peer latency, interfaces & DNS, and 1-click Wake-on-LAN",
+  "homepage": "https://github.com/yanntalhouarne/omarchy-net-lens",
+  "repository": "https://github.com/yanntalhouarne/omarchy-net-lens",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "NetLens",
+    "description": "Monitor ZeroTier, Tailscale, NetBird & WireGuard meshes, live interfaces & DNS, latency probes, and 1-click Wake-on-LAN for your LAN & homelab hosts",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "settings": {
+    "defaults": {
+      "refreshIntervalSec": 20,
+      "showBarBadge": true,
+      "probePeersOnOpen": true
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Background poll interval (seconds)",
+        "description": "How often NetLens refreshes active mesh VPN interfaces and link health while closed.",
+        "defaultValue": 20,
+        "min": 10,
+        "max": 120
+      },
+      {
+        "key": "showBarBadge",
+        "type": "boolean",
+        "label": "Show active mesh badge in bar",
+        "description": "Display a compact mesh label (e.g. ZT, TS, WG) beside the NetLens icon on horizontal bars.",
+        "defaultValue": true
+      },
+      {
+        "key": "probePeersOnOpen",
+        "type": "boolean",
+        "label": "Probe latency when opening popup",
+        "description": "Measure gateway, DNS, and mesh peer round-trip latency automatically when opening NetLens.",
+        "defaultValue": true
+      }
+    ]
+  }
+}

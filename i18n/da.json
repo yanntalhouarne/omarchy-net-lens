@@ -1,0 +1,68 @@
+{
+  "plugin.name": "NetLens",
+  "tab.meshes": "Netværk",
+  "tab.wol": "Wake-on-LAN",
+  "tab.interfaces": "Grænseflader",
+  "tab.latency": "Latenstid",
+
+  "header.subtitle": "%1 mesh · %2 peer(s)",
+  "header.lanOnly": "LAN tilsluttet · %1",
+  "header.offline": "Ingen aktiv netværksforbindelse",
+
+  "tooltip.meshes": "%1 aktiv(e) mesh: %2",
+  "tooltip.peers": "%1 online peer(s)",
+  "tooltip.primaryIp": "Primær IP: %1",
+  "tooltip.offline": "Ingen aktiv netværksforbindelse fundet",
+  "tooltip.hint": "Venstreklik: netværk · Højreklik: Wake-on-LAN · Midterklik: opdater",
+
+  "action.refresh": "Opdater nu (R)",
+  "action.addWol": "Tilføj Wake-on-LAN vært",
+  "action.wake": "Væk",
+  "action.waking": "Sender…",
+  "action.save": "Gem enhed",
+  "action.cancel": "Annuller",
+  "action.remove": "Fjern",
+  "action.confirm": "Bekræft",
+  "action.copyIp": "Kopiér IP",
+  "action.runProbe": "Kør test",
+  "action.probing": "Tester…",
+
+  "meshes.empty": "Ingen ZeroTier-, Tailscale-, NetBird- eller WireGuard-netværk fundet.",
+  "meshes.peersCount": "%1 peer(s)",
+  "meshes.noPeers": "Mesh-grænsefladen er aktiv — ingen peers fundet endnu.",
+  "meshes.localIp": "Lokal IP",
+  "meshes.online": "Online",
+  "meshes.degraded": "Nedsat",
+
+  "wol.savedTitle": "Gemte Wake-on-LAN enheder",
+  "wol.empty": "Ingen gemte enheder endnu. Vælg en LAN-enhed nedenfor eller indtast MAC.",
+  "wol.addTitle": "Tilføj Wake-on-LAN enhed",
+  "wol.namePlaceholder": "Navn (f.eks. yann-machine)",
+  "wol.macPlaceholder": "MAC (f.eks. AA:BB:CC:DD:EE:FF)",
+  "wol.ipPlaceholder": "Valgfri IP til online-tjek",
+  "wol.lanPicks": "Fundne LAN-naboer:",
+  "wol.online": "Vågen",
+  "wol.sleeping": "Sover",
+
+  "iface.gatewayTitle": "Standardgateway & DNS",
+  "iface.gateway": "Gateway",
+  "iface.dns": "DNS",
+  "iface.none": "Ingen",
+  "iface.empty": "Ingen aktive netværksgrænseflader fundet.",
+  "iface.rxTx": "↓ %1 · ↑ %2",
+
+  "latency.title": "Live svartider",
+  "latency.empty": "Klik på Kør test for at måle gateway, DNS og mesh-peers.",
+  "latency.unreachable": "Timeout",
+  "latency.gateway": "Gateway",
+  "latency.dns": "DNS",
+  "latency.peer": "Peer",
+
+  "toast.copied": "Kopierede %1",
+  "toast.wolSent": "Wake-on-LAN sendt til %1",
+  "toast.wolSaved": "Gemte %1",
+  "toast.wolRemoved": "Fjernede %1",
+
+  "error.requestFailed": "Netværksopdatering fejlede eller fik timeout",
+  "error.invalidMac": "Indtast en gyldig MAC-adresse (AA:BB:CC:DD:EE:FF)"
+}

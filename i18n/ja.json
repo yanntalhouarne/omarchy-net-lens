@@ -1,0 +1,68 @@
+{
+  "plugin.name": "NetLens",
+  "tab.meshes": "メッシュ",
+  "tab.wol": "Wake-on-LAN",
+  "tab.interfaces": "NIC",
+  "tab.latency": "遅延",
+
+  "header.subtitle": "%1 メッシュ · %2 ピア",
+  "header.lanOnly": "LAN 接続中 · %1",
+  "header.offline": "有効なネットワーク接続なし",
+
+  "tooltip.meshes": "%1 件のメッシュ: %2",
+  "tooltip.peers": "%1 ピアがオンライン",
+  "tooltip.primaryIp": "プライマリ IP: %1",
+  "tooltip.offline": "有効なネットワーク接続が見つかりません",
+  "tooltip.hint": "左クリック: メッシュ · 右クリック: Wake-on-LAN · 中クリック: 更新",
+
+  "action.refresh": "今すぐ更新 (R)",
+  "action.addWol": "Wake-on-LAN デバイス追加",
+  "action.wake": "起動",
+  "action.waking": "送信中…",
+  "action.save": "デバイスを保存",
+  "action.cancel": "キャンセル",
+  "action.remove": "削除",
+  "action.confirm": "確定",
+  "action.copyIp": "IPコピー",
+  "action.runProbe": "計測開始",
+  "action.probing": "計測中…",
+
+  "meshes.empty": "ZeroTier・Tailscale・NetBird・WireGuard インターフェースが見つかりません。",
+  "meshes.peersCount": "%1 ピア",
+  "meshes.noPeers": "メッシュは有効ですが、アクティブなピアはまだ検出されていません。",
+  "meshes.localIp": "ローカル IP",
+  "meshes.online": "オンライン",
+  "meshes.degraded": "低下",
+
+  "wol.savedTitle": "保存済み Wake-on-LAN デバイス",
+  "wol.empty": "保存済みデバイスはありません。LAN の機器を選ぶか MAC アドレスを入力してください。",
+  "wol.addTitle": "Wake-on-LAN デバイスを追加",
+  "wol.namePlaceholder": "名前 (例: yann-machine)",
+  "wol.macPlaceholder": "MAC (例: AA:BB:CC:DD:EE:FF)",
+  "wol.ipPlaceholder": "オンライン確認用 IP (任意)",
+  "wol.lanPicks": "検出された LAN デバイス:",
+  "wol.online": "起動中",
+  "wol.sleeping": "スリープ",
+
+  "iface.gatewayTitle": "デフォルトゲートウェイ & DNS",
+  "iface.gateway": "ゲートウェイ",
+  "iface.dns": "DNS",
+  "iface.none": "なし",
+  "iface.empty": "有効なネットワークインターフェースがありません。",
+  "iface.rxTx": "↓ %1 · ↑ %2",
+
+  "latency.title": "リアルタイム往復遅延",
+  "latency.empty": "計測開始をクリックしてゲートウェイ・DNS・ピアの遅延を測定します。",
+  "latency.unreachable": "タイムアウト",
+  "latency.gateway": "ゲートウェイ",
+  "latency.dns": "DNS",
+  "latency.peer": "ピア",
+
+  "toast.copied": "%1 をコピーしました",
+  "toast.wolSent": "%1 にマジックパケットを送信しました",
+  "toast.wolSaved": "%1 を保存しました",
+  "toast.wolRemoved": "%1 を削除しました",
+
+  "error.requestFailed": "ネットワーク情報の更新が失敗またはタイムアウトしました",
+  "error.invalidMac": "有効な MAC アドレスを入力してください (AA:BB:CC:DD:EE:FF)"
+}

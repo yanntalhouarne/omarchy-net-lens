@@ -1,0 +1,68 @@
+{
+  "plugin.name": "NetLens",
+  "tab.meshes": "Meshes",
+  "tab.wol": "Wake-on-LAN",
+  "tab.interfaces": "Interfaces",
+  "tab.latency": "Latency",
+
+  "header.subtitle": "%1 mesh(es) · %2 peer(s)",
+  "header.lanOnly": "LAN connected · %1",
+  "header.offline": "No active network link",
+
+  "tooltip.meshes": "%1 active mesh(es): %2",
+  "tooltip.peers": "%1 online peer(s)",
+  "tooltip.primaryIp": "Primary IP: %1",
+  "tooltip.offline": "No active network link detected",
+  "tooltip.hint": "Left-click: meshes · Right-click: Wake-on-LAN · Middle-click: refresh",
+
+  "action.refresh": "Refresh now (R)",
+  "action.addWol": "Add Wake-on-LAN host",
+  "action.wake": "Wake",
+  "action.waking": "Sending…",
+  "action.save": "Save Device",
+  "action.cancel": "Cancel",
+  "action.remove": "Remove",
+  "action.confirm": "Confirm",
+  "action.copyIp": "Copy IP",
+  "action.runProbe": "Run Probe",
+  "action.probing": "Probing…",
+
+  "meshes.empty": "No ZeroTier, Tailscale, NetBird, or WireGuard mesh interfaces detected on this machine.",
+  "meshes.peersCount": "%1 peer(s)",
+  "meshes.noPeers": "Mesh interface is up — no active remote peers detected yet.",
+  "meshes.localIp": "Local IP",
+  "meshes.online": "Online",
+  "meshes.degraded": "Degraded",
+
+  "wol.savedTitle": "Saved Wake-on-LAN Devices",
+  "wol.empty": "No saved Wake-on-LAN devices yet. Pick a discovered LAN host below or enter a MAC address.",
+  "wol.addTitle": "Add Wake-on-LAN Device",
+  "wol.namePlaceholder": "Label (e.g. yann-machine)",
+  "wol.macPlaceholder": "MAC (e.g. AA:BB:CC:DD:EE:FF)",
+  "wol.ipPlaceholder": "Optional IP for online check",
+  "wol.lanPicks": "Discovered LAN neighbors:",
+  "wol.online": "Awake",
+  "wol.sleeping": "Asleep",
+
+  "iface.gatewayTitle": "Default Gateway & DNS",
+  "iface.gateway": "Gateway",
+  "iface.dns": "DNS",
+  "iface.none": "None",
+  "iface.empty": "No active network interfaces detected.",
+  "iface.rxTx": "↓ %1 · ↑ %2",
+
+  "latency.title": "Live Round-Trip Latency",
+  "latency.empty": "Click Run Probe to measure gateway, DNS, and mesh peer round-trip times.",
+  "latency.unreachable": "Timeout",
+  "latency.gateway": "Gateway",
+  "latency.dns": "DNS",
+  "latency.peer": "Peer",
+
+  "toast.copied": "Copied %1",
+  "toast.wolSent": "Magic packet sent to %1",
+  "toast.wolSaved": "Saved %1",
+  "toast.wolRemoved": "Removed %1",
+
+  "error.requestFailed": "Network refresh failed or timed out",
+  "error.invalidMac": "Enter a valid MAC address (AA:BB:CC:DD:EE:FF)"
+}

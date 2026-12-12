@@ -1,0 +1,68 @@
+{
+  "plugin.name": "NetLens",
+  "tab.meshes": "Réseaux",
+  "tab.wol": "Wake-on-LAN",
+  "tab.interfaces": "Interfaces",
+  "tab.latency": "Latence",
+
+  "header.subtitle": "%1 mesh · %2 pair(s)",
+  "header.lanOnly": "LAN connecté · %1",
+  "header.offline": "Aucun lien réseau actif",
+
+  "tooltip.meshes": "%1 mesh actif(s) : %2",
+  "tooltip.peers": "%1 pair(s) en ligne",
+  "tooltip.primaryIp": "IP principale : %1",
+  "tooltip.offline": "Aucun lien réseau actif détecté",
+  "tooltip.hint": "Clic gauche : réseaux · Clic droit : Wake-on-LAN · Clic milieu : actualiser",
+
+  "action.refresh": "Actualiser (R)",
+  "action.addWol": "Ajouter un hôte Wake-on-LAN",
+  "action.wake": "Réveiller",
+  "action.waking": "Envoi…",
+  "action.save": "Enregistrer",
+  "action.cancel": "Annuler",
+  "action.remove": "Supprimer",
+  "action.confirm": "Confirmer",
+  "action.copyIp": "Copier l'IP",
+  "action.runProbe": "Tester",
+  "action.probing": "Test en cours…",
+
+  "meshes.empty": "Aucune interface ZeroTier, Tailscale, NetBird ou WireGuard détectée.",
+  "meshes.peersCount": "%1 pair(s)",
+  "meshes.noPeers": "Interface mesh active — aucun pair distant détecté pour le moment.",
+  "meshes.localIp": "IP locale",
+  "meshes.online": "En ligne",
+  "meshes.degraded": "Dégradé",
+
+  "wol.savedTitle": "Appareils Wake-on-LAN enregistrés",
+  "wol.empty": "Aucun appareil enregistré. Choisissez un voisin LAN ci-dessous ou saisissez une adresse MAC.",
+  "wol.addTitle": "Ajouter un appareil Wake-on-LAN",
+  "wol.namePlaceholder": "Nom (ex. yann-machine)",
+  "wol.macPlaceholder": "MAC (ex. AA:BB:CC:DD:EE:FF)",
+  "wol.ipPlaceholder": "IP optionnelle pour vérifier l'état",
+  "wol.lanPicks": "Voisins LAN détectés :",
+  "wol.online": "Actif",
+  "wol.sleeping": "En veille",
+
+  "iface.gatewayTitle": "Passerelle & DNS",
+  "iface.gateway": "Passerelle",
+  "iface.dns": "DNS",
+  "iface.none": "Aucun",
+  "iface.empty": "Aucune interface réseau active détectée.",
+  "iface.rxTx": "↓ %1 · ↑ %2",
+
+  "latency.title": "Latence en temps réel",
+  "latency.empty": "Cliquez sur Tester pour mesurer la passerelle, le DNS et vos pairs.",
+  "latency.unreachable": "Expiré",
+  "latency.gateway": "Passerelle",
+  "latency.dns": "DNS",
+  "latency.peer": "Pair",
+
+  "toast.copied": "%1 copié",
+  "toast.wolSent": "Paquet magique envoyé à %1",
+  "toast.wolSaved": "%1 enregistré",
+  "toast.wolRemoved": "%1 supprimé",
+
+  "error.requestFailed": "Échec ou délai dépassé lors de l'actualisation réseau",
+  "error.invalidMac": "Saisissez une adresse MAC valide (AA:BB:CC:DD:EE:FF)"
+}

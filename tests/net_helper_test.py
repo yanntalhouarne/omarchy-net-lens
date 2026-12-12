@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HELPER_PATH = Path(__file__).resolve().parent.parent / "helpers" / "net_helper.py"
+spec = importlib.util.spec_from_file_location("net_helper", HELPER_PATH)
+assert spec and spec.loader
+NH = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(NH)
+
+
+class NetHelperTest(unittest.TestCase):
+    def test_wol_packet_and_mac_validation(self) -> None:
+        self.assertEqual(NH.normalize_mac("aa-bb-cc-dd-ee-ff"), "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(NH.normalize_mac("00:00:00:00:00:00"), "")
+        self.assertEqual(NH.normalize_mac("ff:ff:ff:ff:ff:ff"), "")
+        pkt = NH.build_wol_packet("aa:bb:cc:dd:ee:ff")
+        self.assertEqual(len(pkt), 102)
+        self.assertEqual(pkt[:6], b"\xff" * 6)
+        self.assertEqual(pkt[6:12], bytes.fromhex("AABBCCDDEEFF"))
+        with self.assertRaises(ValueError):
+            NH.build_wol_packet("invalid")
+
+    def test_interface_neighbor_tailscale_netbird_and_dns_parsers(self) -> None:
+        addr_json = json.dumps([
+            {"ifname": "lo", "operstate": "UNKNOWN", "flags": ["UP"], "addr_info": [{"family": "inet", "local": "127.0.0.1"}]},
+            {"ifname": "ztrfygvgqj", "operstate": "UNKNOWN", "flags": ["UP"], "address": "82:b5:d1:82:91:24", "addr_info": [{"family": "inet", "local": "10.243.219.151", "broadcast": "10.243.255.255"}]},
+            {"ifname": "wlP4p1s0", "operstate": "UP", "flags": ["UP"], "address": "70:26:61:00:42:c2", "addr_info": [{"family": "inet", "local": "10.0.0.175", "broadcast": "10.0.0.255"}]},
+        ])
+        route_json = json.dumps([{"dst": "default", "gateway": "10.0.0.1", "dev": "wlP4p1s0"}])
+        ifaces, gw, self_ips = NH.parse_interfaces_and_routes(addr_json, route_json)
+        self.assertEqual(gw, {"ip": "10.0.0.1", "iface": "wlP4p1s0"})
+        self.assertEqual([i["name"] for i in ifaces], ["ztrfygvgqj", "wlP4p1s0"])
+        self.assertIn("10.243.219.151", self_ips)
+
+        neigh_json = json.dumps([
+            {"dst": "10.243.104.185", "dev": "ztrfygvgqj", "lladdr": "82:cd:d3:8f:0e:fc", "state": ["REACHABLE"]},
+            {"dst": "10.0.0.116", "dev": "wlP4p1s0", "lladdr": "68:1d:ef:5d:55:a8", "state": ["REACHABLE"]},
+            {"dst": "10.0.0.99", "dev": "wlP4p1s0", "state": ["FAILED"]},
+        ])
+        mpeers, lan = NH.parse_neighbors(neigh_json, self_ips, {"10.243.104.185": "pve-home", "10.0.0.116": "yann-itx"})
+        self.assertEqual(mpeers["ztrfygvgqj"][0]["name"], "pve-home")
+        self.assertEqual(lan[0]["name"], "yann-itx")
+        self.assertEqual(lan[0]["mac"], "68:1D:EF:5D:55:A8")
+
+        ts = NH.parse_tailscale_mesh(json.dumps({
+            "BackendState": "Running",
+            "Self": {"TailscaleIPs": ["100.88.1.1"]},
+            "Peer": {"k1": {"HostName": "build-box", "Online": True, "OS": "linux", "TailscaleIPs": ["100.88.14.22"]}},
+        }), self_ips)
+        assert ts is not None
+        self.assertTrue(ts["online"])
+        self.assertEqual(ts["peers"][0]["name"], "build-box")
+
+        nb = NH.parse_netbird_mesh(json.dumps({
+            "netbirdIp": "100.64.0.2/16",
+            "peers": {"details": [{"fqdn": "node1.netbird.cloud", "netbirdIp": "100.64.0.9/32", "status": "Connected"}]},
+        }), self_ips)
+        assert nb is not None
+        self.assertEqual(nb["peers"][0]["name"], "node1")
+
+        self.assertEqual(NH.parse_resolv_conf("# comment\nnameserver 1.1.1.1\nnameserver 9.9.9.9\n"), ["1.1.1.1", "9.9.9.9"])
+
+    def test_private_wol_storage_and_cli_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wpath = os.path.join(td, "wol.json")
+            res = NH.cmd_save_wol(json.dumps({"name": "yann-itx", "mac": "bc:fc:e7:e9:19:b8", "ip": "10.0.0.116"}), wol_path=wpath)
+            self.assertTrue(res["ok"])
+            self.assertEqual(stat.S_IMODE(os.stat(wpath).st_mode), 0o600)
+            self.assertEqual(len(NH._read_wol_devices(wol_path=wpath)), 1)
+
+            # World-readable and symlinks refused on read
+            os.chmod(wpath, 0o644)
+            self.assertEqual(NH._read_wol_devices(wol_path=wpath), [])
+            os.chmod(wpath, 0o600)
+            link = os.path.join(td, "link.json")
+            os.symlink(wpath, link)
+            self.assertEqual(NH._read_wol_devices(wol_path=link), [])
+
+            rm = NH.cmd_remove_wol(res["device"]["id"], wol_path=wpath)
+            self.assertTrue(rm["ok"])
+            self.assertEqual(NH._read_wol_devices(wol_path=wpath), [])
+
+        cli = subprocess.run(
+            [sys.executable, "-B", str(HELPER_PATH), "snapshot"],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        self.assertTrue(json.loads(cli.stdout.strip())["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

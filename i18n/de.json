@@ -1,0 +1,68 @@
+{
+  "plugin.name": "NetLens",
+  "tab.meshes": "Meshes",
+  "tab.wol": "Wake-on-LAN",
+  "tab.interfaces": "Schnittstellen",
+  "tab.latency": "Latenz",
+
+  "header.subtitle": "%1 Mesh(es) · %2 Peer(s)",
+  "header.lanOnly": "LAN verbunden · %1",
+  "header.offline": "Keine aktive Netzwerkverbindung",
+
+  "tooltip.meshes": "%1 aktive Mesh(es): %2",
+  "tooltip.peers": "%1 aktive Peer(s)",
+  "tooltip.primaryIp": "Primäre IP: %1",
+  "tooltip.offline": "Keine aktive Netzwerkverbindung erkannt",
+  "tooltip.hint": "Linksklick: Meshes · Rechtsklick: Wake-on-LAN · Mittelklick: Aktualisieren",
+
+  "action.refresh": "Jetzt aktualisieren (R)",
+  "action.addWol": "Wake-on-LAN-Gerät hinzufügen",
+  "action.wake": "Wecken",
+  "action.waking": "Sende…",
+  "action.save": "Gerät speichern",
+  "action.cancel": "Abbrechen",
+  "action.remove": "Entfernen",
+  "action.confirm": "Bestätigen",
+  "action.copyIp": "IP kopieren",
+  "action.runProbe": "Messung starten",
+  "action.probing": "Messe…",
+
+  "meshes.empty": "Keine ZeroTier-, Tailscale-, NetBird- oder WireGuard-Schnittstellen erkannt.",
+  "meshes.peersCount": "%1 Peer(s)",
+  "meshes.noPeers": "Mesh-Schnittstelle ist aktiv — noch keine aktiven Peers erkannt.",
+  "meshes.localIp": "Lokale IP",
+  "meshes.online": "Online",
+  "meshes.degraded": "Eingeschränkt",
+
+  "wol.savedTitle": "Gespeicherte Wake-on-LAN-Geräte",
+  "wol.empty": "Noch keine Wake-on-LAN-Geräte gespeichert. Wähle einen LAN-Nachbarn oder gib eine MAC ein.",
+  "wol.addTitle": "Wake-on-LAN-Gerät hinzufügen",
+  "wol.namePlaceholder": "Name (z. B. yann-machine)",
+  "wol.macPlaceholder": "MAC (z. B. AA:BB:CC:DD:EE:FF)",
+  "wol.ipPlaceholder": "Optionale IP für Online-Prüfung",
+  "wol.lanPicks": "Erkannte LAN-Nachbarn:",
+  "wol.online": "Wach",
+  "wol.sleeping": "Ruhezustand",
+
+  "iface.gatewayTitle": "Standard-Gateway & DNS",
+  "iface.gateway": "Gateway",
+  "iface.dns": "DNS",
+  "iface.none": "Keine",
+  "iface.empty": "Keine aktiven Netzwerkschnittstellen erkannt.",
+  "iface.rxTx": "↓ %1 · ↑ %2",
+
+  "latency.title": "Live-Antwortzeiten",
+  "latency.empty": "Klicke auf Messung starten, um Gateway, DNS und Peers zu prüfen.",
+  "latency.unreachable": "Timeout",
+  "latency.gateway": "Gateway",
+  "latency.dns": "DNS",
+  "latency.peer": "Peer",
+
+  "toast.copied": "%1 kopiert",
+  "toast.wolSent": "Magic Packet an %1 gesendet",
+  "toast.wolSaved": "%1 gespeichert",
+  "toast.wolRemoved": "%1 entfernt",
+
+  "error.requestFailed": "Netzwerkaktualisierung fehlgeschlagen",
+  "error.invalidMac": "Gültige MAC-Adresse eingeben (AA:BB:CC:DD:EE:FF)"
+}
