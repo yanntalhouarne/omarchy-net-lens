@@ -925,6 +925,7 @@ def cmd_snapshot(
     allow_public_fallback: bool = False,
     wol_path: str = WOL_PATH,
     zt_token_path: str = ZT_TOKEN_PATH,
+    disable_zt: bool = False,
 ) -> dict[str, Any]:
     ip_bin = shutil.which("ip")
     addr_json = _run_cmd([ip_bin, "-j", "addr", "show"], 1.5)[1] if ip_bin else "[]"
@@ -948,7 +949,7 @@ def cmd_snapshot(
         if d.get("ip") and d.get("name") and d["name"] != d["ip"]:
             hosts_map[d["ip"]] = d["name"]
 
-    zt_token = _read_zt_token(zt_token_path)
+    zt_token = "" if disable_zt else _read_zt_token(zt_token_path)
     zt_ip_names: dict[str, str] = {}
     zt_ip_netnames: dict[str, str] = {}
     zt_online_members: list[dict[str, Any]] = []
@@ -1253,10 +1254,25 @@ def cmd_save_zt_token(raw_stdin: str, token_path: str = ZT_TOKEN_PATH, verify: b
 
 def cmd_clear_zt_token(token_path: str = ZT_TOKEN_PATH) -> dict[str, Any]:
     try:
-        if os.path.exists(token_path):
-            os.unlink(token_path)
+        os.unlink(token_path)
+    except FileNotFoundError:
+        return {"ok": True, "ztTokenConfigured": False}
     except OSError as exc:
-        return {"ok": False, "error": clean_text(str(exc), 120)}
+        # Best-effort wipe if unlink failed, while still reporting deletion failure
+        try:
+            fd = os.open(token_path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+        still_readable = bool(_read_zt_token(token_path))
+        return {
+            "ok": False,
+            "error": f"Could not delete ZeroTier token: {clean_text(str(exc), 120)}",
+            "ztTokenConfigured": still_readable,
+        }
     return {"ok": True, "ztTokenConfigured": False}
 
 
@@ -1267,6 +1283,7 @@ def main(argv: list[str]) -> int:
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("--probe", action="store_true")
     p_snap.add_argument("--allow-public-fallback", action="store_true")
+    p_snap.add_argument("--no-zt", action="store_true")
 
     p_wake = sub.add_parser("wake")
     p_wake.add_argument("--mac", required=True)
@@ -1286,7 +1303,7 @@ def main(argv: list[str]) -> int:
         return 1
 
     if ns.cmd == "snapshot":
-        res = cmd_snapshot(probe=ns.probe, allow_public_fallback=ns.allow_public_fallback)
+        res = cmd_snapshot(probe=ns.probe, allow_public_fallback=ns.allow_public_fallback, disable_zt=ns.no_zt)
     elif ns.cmd == "wake":
         res = cmd_wake(ns.mac)
     elif ns.cmd == "save-wol":

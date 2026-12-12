@@ -44,8 +44,8 @@ rm -rf ~/.config/omarchy/net-lens
 
 ## Security & Privacy
 
-- **Unprivileged & opt-in external queries** — requires zero elevated privileges and never mutates network configuration. Both public DNS fallback probes and ZeroTier Central member-name lookups (`api.zerotier.com`) are strictly **off by default** and require explicit user opt-in.
-- **Hardened local storage** — `~/.config/omarchy/net-lens/wol.json` and the optional `zerotier.token` are read with `O_NOFOLLOW | O_NONBLOCK` + uid/mode `0600` verification (auto-tightening permissive legacy files) and written atomically via `tempfile.mkstemp`. ZeroTier API requests refuse redirects and enforce strict TLS + wall-clock deadlines.
+- **Unprivileged & opt-in external queries** — requires zero elevated privileges and never mutates network configuration. Both public DNS fallback latency probes (`1.1.1.1` / `8.8.8.8`) and ZeroTier Central member-name lookups (`api.zerotier.com`) are strictly **off by default** and require explicit user opt-in. Opening the panel can perform bounded reverse-DNS (`PTR`) lookups for unknown LAN and mesh peer addresses through your system's configured DNS resolver, independently of the public fallback latency probe setting.
+- **Hardened local storage** — `~/.config/omarchy/net-lens/wol.json` and the optional `zerotier.token` are read with `O_NOFOLLOW | O_NONBLOCK` + uid/mode `0600` verification (auto-tightening permissive legacy files) and written atomically via `tempfile.mkstemp`. ZeroTier API requests refuse redirects and enforce strict TLS + wall-clock deadlines; token removal verifies deletion before reporting success and suppresses further API use on failure.
 - **Bounded probes & safe UI** — every subprocess and socket probe enforces strict deadlines plus a `BarWidget.qml` watchdog timer; all dynamic strings render through `Text.PlainText` with neutralized tooltips and stdin-only clipboard copies.
 
 ## License

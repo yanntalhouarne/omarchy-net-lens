@@ -160,6 +160,22 @@ class NetHelperTest(unittest.TestCase):
             self.assertTrue(clr["ok"])
             self.assertFalse(os.path.exists(tpath))
 
+            # Unlink failure must report ok=False and never falsely claim removal
+            ro_dir = os.path.join(td, "ro")
+            os.makedirs(ro_dir, mode=0o700)
+            ro_tok = os.path.join(ro_dir, "zerotier.token")
+            self.assertTrue(NH.cmd_save_zt_token(tok, token_path=ro_tok, verify=False)["ok"])
+            os.chmod(ro_tok, 0o400)
+            os.chmod(ro_dir, 0o500)
+            try:
+                fail_clr = NH.cmd_clear_zt_token(ro_tok)
+                self.assertFalse(fail_clr["ok"])
+                self.assertTrue(fail_clr["ztTokenConfigured"])
+                self.assertIn("Could not delete", fail_clr["error"])
+            finally:
+                os.chmod(ro_dir, 0o700)
+                os.chmod(ro_tok, 0o600)
+
 
 if __name__ == "__main__":
     unittest.main()

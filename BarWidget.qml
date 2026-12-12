@@ -34,6 +34,7 @@ BarWidget {
   property bool probingLatency: false
   property bool wakingDevice: false
   property bool ztTokenConfigured: false
+  property bool ztSuppressed: false
   property bool savingZtToken: false
   property string pastedZtToken: ""
   property string lastError: ""
@@ -108,6 +109,7 @@ BarWidget {
     snapshotProc.buf = ""
     var usePublicFallback = forcePublicFallback !== undefined ? Boolean(forcePublicFallback) : allowPublicFallbackProbes
     var cmd = ["python3", "-B", helperPath, "snapshot"]
+    if (ztSuppressed) cmd.push("--no-zt")
     if (withProbe) {
       cmd.push("--probe")
       if (usePublicFallback) cmd.push("--allow-public-fallback")
@@ -414,6 +416,7 @@ BarWidget {
         var d = JSON.parse(saveZtProc.buf || "{}")
         if (d && d.ok) {
           root.ztTokenConfigured = true
+          root.ztSuppressed = false
           root.lastError = ""
           root._showToast(strings.t("toast.ztSaved"), false)
           panel.onZtTokenSaved()
@@ -431,10 +434,22 @@ BarWidget {
     id: clearZtProc
     property string buf: ""
     stdout: SplitParser { onRead: function(line) { clearZtProc.buf += line } }
-    onExited: function() {
-      root.ztTokenConfigured = false
-      root._showToast(strings.t("toast.ztCleared"), false)
-      root.refreshSnapshot(false)
+    onExited: function(code) {
+      var d = null
+      try { d = JSON.parse(clearZtProc.buf || "{}") } catch (e) {}
+      if (code === 0 && d && d.ok) {
+        root.ztTokenConfigured = false
+        root.ztSuppressed = false
+        root.lastError = ""
+        root._showToast(strings.t("toast.ztCleared"), false)
+        root.refreshSnapshot(false)
+      } else {
+        root.ztSuppressed = true
+        if (d && d.ztTokenConfigured !== undefined) {
+          root.ztTokenConfigured = Boolean(d.ztTokenConfigured)
+        }
+        root.lastError = (d && d.error) ? String(d.error) : strings.t("error.requestFailed")
+      }
     }
   }
 
