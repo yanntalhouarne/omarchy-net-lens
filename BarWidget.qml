@@ -29,12 +29,13 @@ BarWidget {
   property var lanNeighborsList: []
   property var probesList: []
   property var summaryInfo: ({ meshesOnline: 0, meshesTotal: 0, unauthMeshes: 0, meshCodes: [], peersOnline: 0, hasLink: false, primaryIp: "", primaryIface: "" })
-  property var vpnControlInfo: ({ ztCli: false, ztControlReady: false, ztNeedsAuthToken: false, tsCli: false, nbCli: false, nmCli: false, wgProfiles: [] })
+  property var vpnControlInfo: ({ ztCli: false, ztServiceReachable: false, ztControlReady: false, ztNeedsAuthToken: false, ztLocalTokenConfigured: false, ztNodeId: "", ztVersion: "", tsCli: false, nbCli: false, nmCli: false, wgProfiles: [] })
 
   property bool loadingSnapshot: false
   property bool probingLatency: false
   property bool wakingDevice: false
   property bool vpnBusy: false
+  property bool savingZtLocalToken: false
   property string vpnAuthUrl: ""
   property string vpnAuthProvider: ""
   property bool ztTokenConfigured: false
@@ -165,6 +166,12 @@ BarWidget {
       saveZtProc.stdinEnabled = false
       saveZtProc.running = false
     }
+    if (saveZtLocalProc.running) {
+      saveZtLocalProc.payload = ""
+      saveZtLocalProc.stdinEnabled = false
+      saveZtLocalProc.running = false
+    }
+    if (clearZtLocalProc.running) clearZtLocalProc.running = false
     lastError = ""
     saveWolProc.buf = ""
     saveWolProc.payload = JSON.stringify({
@@ -257,6 +264,12 @@ BarWidget {
       saveZtProc.stdinEnabled = false
       saveZtProc.running = false
     }
+    if (saveZtLocalProc.running) {
+      saveZtLocalProc.payload = ""
+      saveZtLocalProc.stdinEnabled = false
+      saveZtLocalProc.running = false
+    }
+    if (clearZtLocalProc.running) clearZtLocalProc.running = false
     savingZtToken = true
     lastError = ""
     saveZtProc.buf = ""
@@ -271,6 +284,37 @@ BarWidget {
     clearZtProc.buf = ""
     clearZtProc.command = ["python3", "-B", helperPath, "clear-zt-token"]
     clearZtProc.running = true
+  }
+
+  function saveZtLocalToken(rawTok) {
+    var tok = String(rawTok || "").trim()
+    if (!tok) {
+      lastError = strings.t("error.invalidZtLocalToken")
+      return
+    }
+    if (demoMode) {
+      _showToast(strings.t("toast.ztLocalSaved"), false)
+      return
+    }
+    if (saveZtLocalProc.running) {
+      saveZtLocalProc.payload = ""
+      saveZtLocalProc.stdinEnabled = false
+      saveZtLocalProc.running = false
+    }
+    savingZtLocalToken = true
+    lastError = ""
+    saveZtLocalProc.buf = ""
+    saveZtLocalProc.payload = tok
+    saveZtLocalProc.stdinEnabled = true
+    saveZtLocalProc.command = ["python3", "-B", helperPath, "save-zt-local-token"]
+    saveZtLocalProc.running = true
+  }
+
+  function clearZtLocalToken() {
+    if (demoMode || clearZtLocalProc.running) return
+    clearZtLocalProc.buf = ""
+    clearZtLocalProc.command = ["python3", "-B", helperPath, "clear-zt-local-token"]
+    clearZtLocalProc.running = true
   }
 
   function copyValue(text) {
@@ -318,6 +362,12 @@ BarWidget {
       saveZtProc.stdinEnabled = false
       saveZtProc.running = false
     }
+    if (saveZtLocalProc.running) {
+      saveZtLocalProc.payload = ""
+      saveZtLocalProc.stdinEnabled = false
+      saveZtLocalProc.running = false
+    }
+    if (clearZtLocalProc.running) clearZtLocalProc.running = false
     if (wlCopyProc.running) {
       wlCopyProc.payload = ""
       wlCopyProc.stdinEnabled = false
@@ -537,18 +587,28 @@ BarWidget {
           else root._showToast(strings.t("toast.ztJoinedPending").arg(d.networkId || ""), false)
         } else if (act === "vpn-leave-zt") {
           root._showToast(strings.t("toast.ztLeft").arg(d.networkId || ""), false)
+        } else if (act === "vpn-set-zt") {
+          if (d.key === "allowManaged") {
+            root._showToast(d.value ? strings.t("toast.ztResumed") : strings.t("toast.ztPaused"), false)
+          } else {
+            root._showToast(strings.t("toast.ztOptionUpdated"), false)
+          }
+        } else if (ast === "authorized") {
+          root._showToast(strings.t("toast.vpnConnected"), false)
         } else if (ast === "needs_login") {
           root._showToast(strings.t("toast.vpnNeedsLogin"), true)
         } else if (ast === "unauthorized") {
           root._showToast(strings.t("toast.vpnUnauth"), true)
-        } else if (act === "vpn-ts-down" || act === "vpn-nb-down" || act === "vpn-wg-down") {
+        } else if (ast === "disconnected") {
           root._showToast(strings.t("toast.vpnDisconnected"), false)
+        } else if (act === "vpn-ts-down" || act === "vpn-nb-down" || act === "vpn-wg-down") {
+          root._showToast(strings.t("toast.vpnDone"), false)
         } else {
-          root._showToast(strings.t("toast.vpnConnected"), false)
+          root._showToast(strings.t("toast.vpnConnecting"), false)
         }
         panel.onVpnActionCompleted(act, d)
         root.refreshSnapshot(false)
-        if (act === "vpn-join-zt" || act === "vpn-ts-up" || act === "vpn-nb-up" || act === "vpn-wg-up") {
+        if (act === "vpn-join-zt" || act === "vpn-set-zt" || act === "vpn-ts-up" || act === "vpn-nb-up" || act === "vpn-wg-up") {
           postVpnRefreshTimer.restart()
         }
       } else {
@@ -609,6 +669,53 @@ BarWidget {
         if (d && d.ztTokenConfigured !== undefined) {
           root.ztTokenConfigured = Boolean(d.ztTokenConfigured)
         }
+        root.lastError = (d && d.error) ? String(d.error) : strings.t("error.requestFailed")
+      }
+    }
+  }
+
+  Process {
+    id: saveZtLocalProc
+    property string buf: ""
+    property string payload: ""
+    onStarted: {
+      if (stdinEnabled && payload) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    stdout: SplitParser { onRead: function(line) { saveZtLocalProc.buf += line } }
+    onExited: function() {
+      root.savingZtLocalToken = false
+      try {
+        var d = JSON.parse(saveZtLocalProc.buf || "{}")
+        if (d && d.ok) {
+          root.lastError = ""
+          root._showToast(strings.t("toast.ztLocalSaved"), false)
+          panel.onZtLocalTokenSaved()
+          root.refreshSnapshot(false)
+        } else {
+          root.lastError = (d && d.error) ? String(d.error) : strings.t("error.invalidZtLocalToken")
+        }
+      } catch (e) {
+        root.lastError = strings.t("error.requestFailed")
+      }
+    }
+  }
+
+  Process {
+    id: clearZtLocalProc
+    property string buf: ""
+    stdout: SplitParser { onRead: function(line) { clearZtLocalProc.buf += line } }
+    onExited: function(code) {
+      var d = null
+      try { d = JSON.parse(clearZtLocalProc.buf || "{}") } catch (e) {}
+      if (code === 0 && d && d.ok) {
+        root.lastError = ""
+        root._showToast(strings.t("toast.ztLocalCleared"), false)
+        root.refreshSnapshot(false)
+      } else {
         root.lastError = (d && d.error) ? String(d.error) : strings.t("error.requestFailed")
       }
     }
@@ -722,6 +829,7 @@ BarWidget {
       probingLatency: root.probingLatency
       wakingDevice: root.wakingDevice
       vpnBusy: root.vpnBusy
+      savingZtLocalToken: root.savingZtLocalToken
       vpnAuthUrl: root.vpnAuthUrl
       vpnAuthProvider: root.vpnAuthProvider
       ztTokenConfigured: root.ztTokenConfigured
@@ -742,6 +850,8 @@ BarWidget {
       onPasteClipboardRequested: function(kind) { root.pasteClipboard(kind) }
       onSaveZtTokenRequested: function(tok) { root.saveZtToken(tok) }
       onClearZtTokenRequested: root.clearZtToken()
+      onSaveZtLocalTokenRequested: function(tok) { root.saveZtLocalToken(tok) }
+      onClearZtLocalTokenRequested: root.clearZtLocalToken()
       onVpnActionRequested: function(act, payload) { root.runVpnAction(act, payload) }
       onOpenAuthUrlRequested: function(u) { root.openAuthUrl(u) }
       onCopyRequested: function(txt) { root.copyValue(txt) }

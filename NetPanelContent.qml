@@ -22,12 +22,13 @@ Item {
   property var lanNeighborsList: []
   property var probesList: []
   property var summaryInfo: ({ meshesOnline: 0, meshesTotal: 0, unauthMeshes: 0, meshCodes: [], peersOnline: 0, hasLink: false, primaryIp: "", primaryIface: "" })
-  property var vpnControlInfo: ({ ztCli: false, ztControlReady: false, ztNeedsAuthToken: false, tsCli: false, nbCli: false, nmCli: false, wgProfiles: [] })
+  property var vpnControlInfo: ({ ztCli: false, ztServiceReachable: false, ztControlReady: false, ztNeedsAuthToken: false, ztLocalTokenConfigured: false, ztNodeId: "", ztVersion: "", tsCli: false, nbCli: false, nmCli: false, wgProfiles: [] })
 
   property bool loadingSnapshot: false
   property bool probingLatency: false
   property bool wakingDevice: false
   property bool vpnBusy: false
+  property bool savingZtLocalToken: false
   property string vpnAuthUrl: ""
   property string vpnAuthProvider: ""
   property bool ztTokenConfigured: false
@@ -41,6 +42,8 @@ Item {
   property bool showAddWol: false
   property bool showZtTokenBox: false
   property bool showConnectVpn: false
+  property bool showZtLocalTokenBox: false
+  property string expandedZtNetId: ""
   property string connectProvider: "zerotier" // "zerotier" | "tailscale" | "netbird" | "wireguard"
   property string armedKey: ""
 
@@ -55,6 +58,8 @@ Item {
   signal pasteClipboardRequested(string kind)
   signal saveZtTokenRequested(string tokenVal)
   signal clearZtTokenRequested()
+  signal saveZtLocalTokenRequested(string tokenVal)
+  signal clearZtLocalTokenRequested()
   signal vpnActionRequested(string action, var payload)
   signal openAuthUrlRequested(string url)
   signal copyRequested(string text)
@@ -145,13 +150,20 @@ Item {
   function applyPastedClipboard(kind, val) {
     var s = String(val || "")
     if (kind === "zt-token") ztTokenInput.text = s.slice(0, 128)
+    else if (kind === "zt-local-token") ztLocalTokInput.text = s.slice(0, 128)
     else if (kind === "zt-nwid") ztNetIdInput.text = s.slice(0, 16)
     else if (kind === "nb-key") nbSetupKeyInput.text = s.slice(0, 128)
   }
 
   function clearSecretInputs() {
     ztTokenInput.text = ""
+    ztLocalTokInput.text = ""
     nbSetupKeyInput.text = ""
+  }
+
+  function onZtLocalTokenSaved() {
+    showZtLocalTokenBox = false
+    ztLocalTokInput.text = ""
   }
 
   function onVpnActionCompleted(action, data) {
@@ -223,8 +235,8 @@ Item {
         return
       }
       if (wolNameInput.activeFocus || wolMacInput.activeFocus || wolIpInput.activeFocus
-          || ztTokenInput.activeFocus || ztNetIdInput.activeFocus || tsServerInput.activeFocus
-          || nbSetupKeyInput.activeFocus || nbMgmtInput.activeFocus) return
+          || ztTokenInput.activeFocus || ztLocalTokInput.activeFocus || ztNetIdInput.activeFocus
+          || tsServerInput.activeFocus || nbSetupKeyInput.activeFocus || nbMgmtInput.activeFocus) return
       if (event.key === Qt.Key_R) {
         popup.refreshRequested(true)
         event.accepted = true
@@ -414,8 +426,36 @@ Item {
           font.family: Style.font.family
           font.pixelSize: Math.max(9, Style.font.caption - 1)
           font.bold: true
-          Layout.fillWidth: true
         }
+
+        // Clickable 10-char ZeroTier Node ID copy pill (for authorizing on ZeroTier Central)
+        Rectangle {
+          visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.ztNodeId)
+          radius: Style.space(4)
+          color: ztNodeHov.hovered
+            ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.22)
+            : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.05)
+          border.width: Style.spacing.hairline
+          border.color: popup.cardBorder
+          implicitWidth: ztNodeRow.implicitWidth + Style.space(10)
+          implicitHeight: Style.space(19)
+          HoverHandler { id: ztNodeHov }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: popup.copyRequested(popup.vpnControlInfo.ztNodeId)
+          }
+          Row {
+            id: ztNodeRow
+            anchors.centerIn: parent
+            spacing: Style.space(4)
+            PlainText { text: strings.t("vpn.ztNodePrefix"); color: popup.muted; font.family: Style.font.family; font.pixelSize: Math.max(8, Style.font.caption - 2); anchors.verticalCenter: parent.verticalCenter }
+            PlainText { text: popup.vpnControlInfo ? (popup.vpnControlInfo.ztNodeId || "") : ""; color: popup.fg; font.family: Style.font.family; font.pixelSize: Math.max(8, Style.font.caption - 1); font.bold: true; anchors.verticalCenter: parent.verticalCenter }
+            PlainText { text: "󰆏"; color: ztNodeHov.hovered ? popup.accent : popup.muted; font.family: Style.font.family; font.pixelSize: Math.max(8, Style.font.caption - 2); anchors.verticalCenter: parent.verticalCenter }
+          }
+        }
+
+        Item { Layout.fillWidth: true }
 
         // Opt-in ZeroTier Central API token toggle
         Button {
@@ -539,8 +579,10 @@ Item {
             width: parent.width
             spacing: Style.space(5)
 
+            readonly property bool ztAvailable: Boolean(popup.vpnControlInfo && (popup.vpnControlInfo.ztCli || popup.vpnControlInfo.ztServiceReachable))
+
             PlainText {
-              visible: !(popup.vpnControlInfo && popup.vpnControlInfo.ztCli)
+              visible: !parent.ztAvailable
               width: parent.width
               wrapMode: Text.WordWrap
               text: strings.t("vpn.ztMissing")
@@ -549,30 +591,139 @@ Item {
               font.pixelSize: Math.max(9, Style.font.caption - 1)
             }
 
+            // In-panel Local ZeroTier authtoken setup (auto-shown when needed, or toggled via Local Token button)
             Rectangle {
-              visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.ztCli && popup.vpnControlInfo.ztNeedsAuthToken)
+              visible: parent.ztAvailable && Boolean(popup.vpnControlInfo && (popup.vpnControlInfo.ztNeedsAuthToken || popup.showZtLocalTokenBox))
               width: parent.width
-              implicitHeight: ztSetupTxt.implicitHeight + Style.space(10)
+              implicitHeight: ztLocCol.implicitHeight + Style.space(12)
               radius: Style.space(4)
-              color: Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.12)
+              color: popup.vpnControlInfo && popup.vpnControlInfo.ztNeedsAuthToken
+                ? Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.11)
+                : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.04)
               border.width: Style.spacing.hairline
-              border.color: Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.45)
-              PlainText {
-                id: ztSetupTxt
+              border.color: popup.vpnControlInfo && popup.vpnControlInfo.ztNeedsAuthToken
+                ? Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.45)
+                : popup.cardBorder
+
+              Column {
+                id: ztLocCol
                 anchors.left: parent.left
                 anchors.right: parent.right
-                anchors.verticalCenter: parent.verticalCenter
+                anchors.top: parent.top
                 anchors.margins: Style.space(7)
-                wrapMode: Text.WordWrap
-                text: strings.t("vpn.ztAuthHint")
-                color: popup.warnCol
-                font.family: Style.font.family
-                font.pixelSize: Math.max(8, Style.font.caption - 1)
+                spacing: Style.space(5)
+
+                PlainText {
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: strings.t("vpn.ztAuthHint")
+                  color: popup.vpnControlInfo && popup.vpnControlInfo.ztNeedsAuthToken ? popup.warnCol : popup.muted
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(8, Style.font.caption - 1)
+                }
+
+                RowLayout {
+                  width: parent.width
+                  spacing: Style.space(6)
+
+                  Rectangle {
+                    Layout.fillWidth: true
+                    implicitHeight: Style.space(24)
+                    radius: Style.space(4)
+                    color: popup.inputBg
+                    border.width: Style.spacing.hairline
+                    border.color: ztLocalTokInput.activeFocus ? popup.accent : popup.cardBorder
+
+                    TextInput {
+                      id: ztLocalTokInput
+                      anchors.fill: parent
+                      anchors.leftMargin: Style.space(7)
+                      anchors.rightMargin: Style.space(7)
+                      verticalAlignment: TextInput.AlignVCenter
+                      echoMode: TextInput.Password
+                      maximumLength: 128
+                      color: popup.fg
+                      font.family: Style.font.family
+                      font.pixelSize: Style.font.caption
+                      clip: true
+                      onAccepted: if (!popup.savingZtLocalToken) popup.saveZtLocalTokenRequested(text)
+                      Keys.onShortcutOverride: function(event) {
+                        if (event.matches(StandardKey.Paste)
+                            || (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier))
+                            || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+                          event.accepted = true
+                        }
+                      }
+                      Keys.onPressed: function(event) {
+                        if (event.matches(StandardKey.Paste)
+                            || (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier))
+                            || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+                          event.accepted = true
+                          popup.pasteClipboardRequested("zt-local-token")
+                        }
+                      }
+                      MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.MiddleButton | Qt.RightButton
+                        onPressed: function(mouse) {
+                          mouse.accepted = true
+                          if (mouse.button === Qt.MiddleButton) popup.pasteClipboardRequested("zt-local-token")
+                        }
+                      }
+                      PlainText {
+                        visible: ztLocalTokInput.text.length === 0
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: strings.t("vpn.ztLocalTokPlaceholder")
+                        color: popup.muted
+                        font.family: Style.font.family
+                        font.pixelSize: Math.max(8, Style.font.caption - 1)
+                      }
+                    }
+                  }
+
+                  Button {
+                    text: strings.t("action.paste")
+                    fontSize: Math.max(8, Style.font.caption - 1)
+                    bordered: true
+                    horizontalPadding: Style.space(6)
+                    verticalPadding: Style.space(1)
+                    foreground: popup.fg
+                    accent: popup.accent
+                    onClicked: popup.pasteClipboardRequested("zt-local-token")
+                  }
+
+                  Button {
+                    text: popup.savingZtLocalToken ? "…" : strings.t("action.save")
+                    fontSize: Math.max(8, Style.font.caption - 1)
+                    bordered: true
+                    horizontalPadding: Style.space(7)
+                    verticalPadding: Style.space(1)
+                    foreground: popup.accent
+                    accent: popup.accent
+                    enabled: !popup.savingZtLocalToken
+                    onClicked: popup.saveZtLocalTokenRequested(ztLocalTokInput.text)
+                  }
+
+                  Button {
+                    visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.ztLocalTokenConfigured)
+                    text: strings.t("action.remove")
+                    fontSize: Math.max(8, Style.font.caption - 1)
+                    bordered: true
+                    horizontalPadding: Style.space(6)
+                    verticalPadding: Style.space(1)
+                    foreground: popup.critCol
+                    accent: popup.critCol
+                    onClicked: {
+                      popup.showZtLocalTokenBox = false
+                      popup.clearZtLocalTokenRequested()
+                    }
+                  }
+                }
               }
             }
 
             RowLayout {
-              visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.ztCli)
+              visible: parent.ztAvailable
               width: parent.width
               spacing: Style.space(6)
 
@@ -629,6 +780,19 @@ Item {
                 accent: popup.accent
                 enabled: !popup.vpnBusy
                 onClicked: popup._submitJoinZt()
+              }
+
+              Button {
+                visible: Boolean(popup.vpnControlInfo && (popup.vpnControlInfo.ztCli || popup.vpnControlInfo.ztServiceReachable) && !popup.vpnControlInfo.ztNeedsAuthToken)
+                iconText: "󰌋"
+                iconSize: Style.font.caption
+                tooltipText: Model.neutralizeMarkup(strings.t("vpn.ztLocalTokTooltip"), 48)
+                bordered: true
+                horizontalPadding: Style.space(5)
+                verticalPadding: Style.space(2)
+                foreground: popup.showZtLocalTokenBox || (popup.vpnControlInfo && popup.vpnControlInfo.ztLocalTokenConfigured) ? popup.accent : popup.muted
+                accent: popup.accent
+                onClicked: popup.showZtLocalTokenBox = !popup.showZtLocalTokenBox
               }
             }
           }
@@ -1215,7 +1379,7 @@ Item {
                       onClicked: popup.openAuthUrlRequested(mCard.safeAuthUrl)
                     }
 
-                    // 1-click Connect for disconnected Tailscale / NetBird / WireGuard profiles
+                    // 1-click Connect / Resume for paused ZeroTier or disconnected Tailscale / NetBird / WireGuard
                     Button {
                       visible: Boolean(mCard.modelData.canConnect)
                       text: strings.t("vpn.connect")
@@ -1227,10 +1391,25 @@ Item {
                       accent: popup.accent
                       enabled: !popup.vpnBusy
                       onClicked: {
-                        if (mCard.modelData.kind === "tailscale") popup.vpnActionRequested("vpn-ts-up", {})
+                        if (mCard.modelData.kind === "zerotier" && mCard.tid) popup.vpnActionRequested("vpn-set-zt", { networkId: mCard.tid, key: "allowManaged", value: true })
+                        else if (mCard.modelData.kind === "tailscale") popup.vpnActionRequested("vpn-ts-up", {})
                         else if (mCard.modelData.kind === "netbird") popup.vpnActionRequested("vpn-nb-up", {})
                         else if (mCard.modelData.kind === "wireguard" && mCard.tid) popup.vpnActionRequested("vpn-wg-up", { uuid: mCard.tid })
                       }
+                    }
+
+                    // Expandable ZeroTier per-network options (Managed / DNS / Default Route / Global)
+                    Button {
+                      visible: Boolean(mCard.modelData.kind === "zerotier" && mCard.modelData.canConfigure && mCard.tid)
+                      iconText: "󰒓"
+                      iconSize: Style.font.caption
+                      tooltipText: Model.neutralizeMarkup(strings.t("vpn.ztOptionsTooltip"), 48)
+                      bordered: true
+                      horizontalPadding: Style.space(5)
+                      verticalPadding: Style.space(1)
+                      foreground: popup.expandedZtNetId === mCard.tid ? popup.accent : popup.muted
+                      accent: popup.accent
+                      onClicked: popup.expandedZtNetId = (popup.expandedZtNetId === mCard.tid) ? "" : mCard.tid
                     }
 
                     // Clickable local mesh IP badge
@@ -1277,6 +1456,70 @@ Item {
                         else if (mCard.modelData.kind === "netbird") popup.vpnActionRequested("vpn-nb-down", {})
                         else if (mCard.modelData.kind === "wireguard") popup.vpnActionRequested("vpn-wg-down", { uuid: mCard.tid })
                       })
+                    }
+                  }
+
+                  // Collapsible ZeroTier Per-Network Options Strip (Network ID copy + Managed/DNS/Default/Global toggles)
+                  Flow {
+                    visible: Boolean(mCard.modelData.kind === "zerotier" && mCard.modelData.canConfigure && mCard.tid && popup.expandedZtNetId === mCard.tid)
+                    width: parent.width
+                    spacing: Style.space(5)
+
+                    Rectangle {
+                      radius: Style.space(3)
+                      color: nwidHov.hovered ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.20) : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.05)
+                      border.width: Style.spacing.hairline
+                      border.color: popup.cardBorder
+                      implicitWidth: nwidRow.implicitWidth + Style.space(8)
+                      implicitHeight: Style.space(19)
+                      HoverHandler { id: nwidHov }
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: popup.copyRequested(mCard.tid)
+                      }
+                      Row {
+                        id: nwidRow
+                        anchors.centerIn: parent
+                        spacing: Style.space(4)
+                        PlainText { text: mCard.tid; color: popup.muted; font.family: Style.font.family; font.pixelSize: Math.max(8, Style.font.caption - 2); anchors.verticalCenter: parent.verticalCenter }
+                        PlainText { text: "󰆏"; color: nwidHov.hovered ? popup.accent : popup.muted; font.family: Style.font.family; font.pixelSize: Math.max(8, Style.font.caption - 2); anchors.verticalCenter: parent.verticalCenter }
+                      }
+                    }
+
+                    Repeater {
+                      model: [
+                        { key: "allowManaged", label: strings.t("vpn.optManaged"), val: Boolean(mCard.modelData.allowManaged) },
+                        { key: "allowDNS",     label: strings.t("vpn.optDns"),     val: Boolean(mCard.modelData.allowDNS) },
+                        { key: "allowDefault", label: strings.t("vpn.optDefault"), val: Boolean(mCard.modelData.allowDefault) },
+                        { key: "allowGlobal",  label: strings.t("vpn.optGlobal"),  val: Boolean(mCard.modelData.allowGlobal) }
+                      ]
+                      delegate: Rectangle {
+                        id: optPill
+                        required property var modelData
+                        radius: Style.space(3)
+                        color: modelData.val
+                          ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.22)
+                          : (optHov.hovered ? Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.10) : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.04))
+                        border.width: Style.spacing.hairline
+                        border.color: modelData.val ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.55) : popup.cardBorder
+                        implicitWidth: optRow.implicitWidth + Style.space(10)
+                        implicitHeight: Style.space(19)
+                        HoverHandler { id: optHov }
+                        MouseArea {
+                          anchors.fill: parent
+                          cursorShape: Qt.PointingHandCursor
+                          enabled: !popup.vpnBusy
+                          onClicked: popup.vpnActionRequested("vpn-set-zt", { networkId: mCard.tid, key: optPill.modelData.key, value: !optPill.modelData.val })
+                        }
+                        Row {
+                          id: optRow
+                          anchors.centerIn: parent
+                          spacing: Style.space(4)
+                          Rectangle { width: 6; height: 6; radius: 3; color: optPill.modelData.val ? popup.okCol : popup.muted; anchors.verticalCenter: parent.verticalCenter }
+                          PlainText { text: optPill.modelData.label; color: optPill.modelData.val ? popup.fg : popup.muted; font.family: Style.font.family; font.pixelSize: Math.max(8, Style.font.caption - 2); font.bold: optPill.modelData.val; anchors.verticalCenter: parent.verticalCenter }
+                        }
+                      }
                     }
                   }
 

@@ -32,6 +32,10 @@ test("MAC, IPv4, latency, badge, and tooltip helpers work safely", () => {
   const demo = M.buildDemoState()
   assert.equal(M.formatBarBadge(demo.summary), "ZT+TS 5")
   assert.equal(M.computeHealthState(demo.summary), "warn") // 1 unauthorized ZeroTier network in demo
+  assert.equal(demo.vpnControl.ztNodeId, "a1b2c3d4e5")
+  assert.equal(demo.vpnControl.ztLocalTokenConfigured, true)
+  assert.equal(demo.meshes[0].canConfigure, true)
+  assert.equal(demo.meshes[0].allowManaged, true)
   assert.equal(M.computeHealthState({ hasLink: true, meshesOnline: 2, meshesTotal: 2, unauthMeshes: 0 }), "ok")
   assert.equal(M.computeHealthState({ hasLink: false, meshesOnline: 0 }), "error")
   assert.equal(M.computeHealthState({ hasLink: true, meshesOnline: 1, meshesTotal: 2 }), "warn")

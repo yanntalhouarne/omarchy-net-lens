@@ -32,8 +32,13 @@ from typing import Any
 CONFIG_DIR = os.path.expanduser("~/.config/omarchy/net-lens")
 WOL_PATH = os.path.join(CONFIG_DIR, "wol.json")
 ZT_TOKEN_PATH = os.path.join(CONFIG_DIR, "zerotier.token")
+ZT_LOCAL_TOKEN_PATH = os.path.join(CONFIG_DIR, "zerotier-local.token")
+ZT_USER_HOME_TOKEN_PATH = os.path.expanduser("~/.zeroTierOneAuthToken")
+ZT_LOCAL_HOST = "127.0.0.1"
+ZT_LOCAL_PORT = 9993
 ZT_API_HOST = "api.zerotier.com"
 MAX_ZT_RESPONSE_BYTES = 1024 * 1024
+ZT_ALLOWED_OPTIONS = {"allowManaged", "allowDNS", "allowDefault", "allowGlobal"}
 
 MAX_WOL_DEVICES = 24
 MAX_PEERS_PER_MESH = 32
@@ -43,6 +48,8 @@ PROBE_TOTAL_DEADLINE_SEC = 3.2
 MAC_RE = re.compile(r"^([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})$")
 DEV_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ZT_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{20,128}$")
+ZT_LOCAL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{16,128}$")
+ZT_NODEID_RE = re.compile(r"^[0-9a-fA-F]{10}$")
 ZT_NETID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
 NB_SETUP_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 NM_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -340,10 +347,10 @@ def _reverse_dns_hosts(ips: list[str], timeout: float = 0.8) -> dict[str, str]:
     return out
 
 
-def _read_zt_token(token_path: str = ZT_TOKEN_PATH) -> str:
+def _read_private_secret(path: str, pattern: re.Pattern[str]) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(token_path, flags)
+        fd = os.open(path, flags)
     except OSError:
         return ""
     try:
@@ -359,7 +366,7 @@ def _read_zt_token(token_path: str = ZT_TOKEN_PATH) -> str:
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             fd = -1
             tok = fh.read(256).strip()
-            return tok if ZT_TOKEN_RE.match(tok) else ""
+            return tok if pattern.match(tok) else ""
     except OSError:
         return ""
     finally:
@@ -368,6 +375,106 @@ def _read_zt_token(token_path: str = ZT_TOKEN_PATH) -> str:
                 os.close(fd)
             except OSError:
                 pass
+
+
+def _read_zt_token(token_path: str = ZT_TOKEN_PATH) -> str:
+    return _read_private_secret(token_path, ZT_TOKEN_RE)
+
+
+def _read_zt_local_token(
+    local_token_path: str = ZT_LOCAL_TOKEN_PATH,
+    home_token_path: str = ZT_USER_HOME_TOKEN_PATH,
+) -> tuple[str, bool]:
+    """Return (token, saved_in_plugin_config) from plugin 0600 file or ~/.zeroTierOneAuthToken."""
+    saved = _read_private_secret(local_token_path, ZT_LOCAL_TOKEN_RE)
+    if saved:
+        return saved, True
+    if home_token_path:
+        home_tok = _read_private_secret(home_token_path, ZT_LOCAL_TOKEN_RE)
+        if home_tok:
+            return home_tok, False
+    return "", False
+
+
+def _zt_local_request(
+    method: str,
+    path: str,
+    token: str,
+    body_obj: dict[str, Any] | None = None,
+    timeout: float = 2.5,
+    port: int = ZT_LOCAL_PORT,
+) -> tuple[int, Any, str]:
+    """Hardcoded loopback-only HTTP request to local ZeroTier daemon (127.0.0.1:9993) with X-ZT1-Auth."""
+    if not path.startswith("/"):
+        return 0, None, "Invalid ZeroTier local API path."
+    deadline = time.monotonic() + max(0.3, float(timeout))
+    conn: http.client.HTTPConnection | None = None
+    try:
+        conn = http.client.HTTPConnection(ZT_LOCAL_HOST, int(port), timeout=max(0.2, deadline - time.monotonic()))
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(max(0.05, deadline - time.monotonic()))
+        headers = {
+            "X-ZT1-Auth": token,
+            "Accept": "application/json",
+            "User-Agent": "NetLens/1.1",
+        }
+        payload: bytes | None = None
+        if body_obj is not None:
+            payload = json.dumps(body_obj).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=headers)
+        if conn.sock is not None:
+            conn.sock.settimeout(max(0.05, deadline - time.monotonic()))
+        resp = conn.getresponse()
+        if resp.status in (301, 302, 303, 307, 308):
+            return resp.status, None, "Unexpected redirect from local ZeroTier service."
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return 0, None, "Local ZeroTier service timed out."
+            if conn.sock is not None:
+                conn.sock.settimeout(max(0.05, rem))
+            want = min(16384, 524288 + 1 - total)
+            part = resp.read1(want) if hasattr(resp, "read1") else resp.read(want)
+            if not part:
+                break
+            total += len(part)
+            if total > 524288:
+                return resp.status, None, "Local ZeroTier response exceeded safety size limit."
+            chunks.append(part)
+        text = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        parsed: Any = {}
+        if text:
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = text
+        if resp.status in (401, 403):
+            return resp.status, None, "Local ZeroTier auth token rejected (401)."
+        if resp.status < 200 or resp.status >= 300:
+            return resp.status, None, f"Local ZeroTier service HTTP {resp.status}."
+        return resp.status, parsed, ""
+    except (socket.timeout, TimeoutError):
+        return 0, None, "Local ZeroTier service timed out."
+    except (OSError, http.client.HTTPException):
+        return 0, None, "Local ZeroTier service (127.0.0.1:9993) is not reachable."
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _probe_zt_local_port(port: int = ZT_LOCAL_PORT, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((ZT_LOCAL_HOST, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _write_zt_token(token: str, token_path: str = ZT_TOKEN_PATH) -> None:
@@ -744,12 +851,15 @@ def _map_zt_auth_status(raw_status: Any) -> str:
     return "error" if st else ""
 
 
-def parse_zerotier_networks(zt_json: str) -> list[dict[str, Any]]:
-    """Parse `zerotier-cli -j listnetworks` into normalized ZeroTier network & authorization records."""
-    try:
-        arr = json.loads(zt_json or "[]")
-    except ValueError:
-        return []
+def parse_zerotier_networks(zt_json: Any) -> list[dict[str, Any]]:
+    """Parse ZeroTier local `/network` or `zerotier-cli -j listnetworks` into normalized records."""
+    if isinstance(zt_json, list):
+        arr = zt_json
+    else:
+        try:
+            arr = json.loads(str(zt_json or "[]"))
+        except ValueError:
+            return []
     if not isinstance(arr, list):
         return []
     out: list[dict[str, Any]] = []
@@ -762,7 +872,13 @@ def parse_zerotier_networks(zt_json: str) -> list[dict[str, Any]]:
             continue
         seen.add(nwid)
         raw_status = clean_text(item.get("status") or "", 32).upper()
+        allow_managed = bool(item.get("allowManaged", True))
+        allow_dns = bool(item.get("allowDNS", False))
+        allow_default = bool(item.get("allowDefault", False))
+        allow_global = bool(item.get("allowGlobal", False))
         auth_status = _map_zt_auth_status(raw_status)
+        if auth_status == "authorized" and not allow_managed:
+            auth_status = "disconnected"
         name = clean_text(item.get("name") or "", 40)
         iface = clean_text(item.get("portDeviceName") or "", 32)
         ips = [normalize_ipv4(a) for a in (item.get("assignedAddresses") or []) if normalize_ipv4(a)]
@@ -774,9 +890,29 @@ def parse_zerotier_networks(zt_json: str) -> list[dict[str, Any]]:
             "iface": iface,
             "localIp": ips[0] if ips else "",
             "netType": clean_text(item.get("type") or "", 16).upper(),
+            "allowManaged": allow_managed,
+            "allowDNS": allow_dns,
+            "allowDefault": allow_default,
+            "allowGlobal": allow_global,
             "authUrl": f"https://my.zerotier.com/network/{nwid}" if auth_status == "unauthorized" else "",
         })
     return out
+
+
+def parse_zerotier_status(status_obj: Any) -> tuple[str, str]:
+    """Extract validated (10-hex nodeId, version) from ZeroTier `/status` or `zerotier-cli -j info`."""
+    obj = status_obj
+    if isinstance(status_obj, str):
+        try:
+            obj = json.loads(status_obj or "{}")
+        except ValueError:
+            return "", ""
+    if not isinstance(obj, dict):
+        return "", ""
+    raw_addr = str(obj.get("address") or "").strip().lower()
+    node_id = raw_addr if ZT_NODEID_RE.match(raw_addr) else ""
+    version = clean_text(obj.get("version") or "", 24)
+    return node_id, version
 
 
 def parse_nm_wireguard_profiles(text: str) -> list[dict[str, Any]]:
@@ -1159,17 +1295,45 @@ def cmd_snapshot(
     have_ts = False
     have_nb = False
 
-    # Local CLI VPN control discovery (100% unprivileged)
+    # Local ZeroTier service API (127.0.0.1:9993) + CLI VPN control discovery (100% unprivileged)
     zt_bin = shutil.which("zerotier-cli")
+    zt_local_tok, zt_local_tok_saved = _read_zt_local_token()
     zt_cli_nets: list[dict[str, Any]] = []
     zt_control_ready = False
     zt_needs_auth_token = False
-    if zt_bin:
+    zt_node_id = ""
+    zt_version = ""
+    zt_service_reachable = False
+
+    if zt_local_tok:
+        st_code, st_data, _ = _zt_local_request("GET", "/status", zt_local_tok, timeout=1.5)
+        if st_code == 200 and isinstance(st_data, dict):
+            zt_service_reachable = True
+            zt_node_id, zt_version = parse_zerotier_status(st_data)
+            nc, ndata, _ = _zt_local_request("GET", "/network", zt_local_tok, timeout=1.8)
+            if nc == 200 and isinstance(ndata, list):
+                zt_control_ready = True
+                zt_cli_nets = parse_zerotier_networks(ndata)
+        elif st_code in (401, 403):
+            zt_service_reachable = True
+            zt_needs_auth_token = True
+
+    if not zt_control_ready and zt_bin:
         zrc, zout = _run_cmd([zt_bin, "-j", "listnetworks"], 2.0, merge_stderr=True)
         if zrc == 0:
             zt_control_ready = True
+            zt_service_reachable = True
             zt_cli_nets = parse_zerotier_networks(zout)
+            if not zt_node_id:
+                irc, iout = _run_cmd([zt_bin, "-j", "info"], 1.5)
+                if irc == 0:
+                    zt_node_id, zt_version = parse_zerotier_status(iout)
         elif "authtoken" in zout.lower() or "permission" in zout.lower() or "root" in zout.lower():
+            zt_needs_auth_token = True
+            zt_service_reachable = _probe_zt_local_port()
+    elif not zt_control_ready and not zt_service_reachable and has_zt_iface:
+        zt_service_reachable = _probe_zt_local_port()
+        if zt_service_reachable:
             zt_needs_auth_token = True
 
     nm_bin = shutil.which("nmcli")
@@ -1230,6 +1394,7 @@ def cmd_snapshot(
             nwid = zmeta["networkId"] if zmeta else ""
             mesh_label = f"ZeroTier ({local_netname})" if local_netname else (f"ZeroTier ({nwid})" if nwid else f"ZeroTier ({iface['name']})")
             auth_status = zmeta["authStatus"] if zmeta else ("authorized" if (iface["up"] and bool(iface["ipv4"])) else "")
+            allow_managed = zmeta["allowManaged"] if zmeta else True
             meshes.append({
                 "id": f"mesh-{iface['name']}",
                 "kind": "zerotier",
@@ -1241,9 +1406,14 @@ def cmd_snapshot(
                 "authStatus": auth_status,
                 "authLabel": zmeta["status"] if zmeta else ("OK" if auth_status == "authorized" else ""),
                 "authUrl": zmeta["authUrl"] if zmeta else "",
-                "canConnect": False,
+                "allowManaged": allow_managed,
+                "allowDNS": zmeta["allowDNS"] if zmeta else False,
+                "allowDefault": zmeta["allowDefault"] if zmeta else False,
+                "allowGlobal": zmeta["allowGlobal"] if zmeta else False,
+                "canConfigure": bool(zt_control_ready and nwid),
+                "canConnect": bool(zt_control_ready and nwid and not allow_managed),
                 "canDisconnect": bool(zt_control_ready and nwid),
-                "online": (auth_status == "authorized" if zmeta else True) and iface["up"] and bool(iface["ipv4"]),
+                "online": (auth_status == "authorized" and allow_managed if zmeta else True) and iface["up"] and bool(iface["ipv4"]),
                 "localIp": iface["ipv4"] or (zmeta["localIp"] if zmeta else ""),
                 "peers": peers[:MAX_PEERS_PER_MESH],
             })
@@ -1316,13 +1486,14 @@ def cmd_snapshot(
                 "peers": mesh_peers_by_dev.get(iface["name"], [])[:MAX_PEERS_PER_MESH],
             })
 
-    # Include ZeroTier networks joined via CLI that don't yet have an up interface (e.g., ACCESS_DENIED / pending)
+    # Include ZeroTier networks joined via daemon/CLI that don't yet have an up interface (e.g., ACCESS_DENIED / paused / pending)
     for zmeta in zt_cli_nets:
         nwid = zmeta["networkId"]
         if nwid in seen_zt_nwids:
             continue
         seen_zt_nwids.add(nwid)
         lbl = f"ZeroTier ({zmeta['name']})" if zmeta["name"] else f"ZeroTier ({nwid})"
+        allow_managed = bool(zmeta.get("allowManaged", True))
         meshes.append({
             "id": f"mesh-zt-{nwid}",
             "kind": "zerotier",
@@ -1334,9 +1505,14 @@ def cmd_snapshot(
             "authStatus": zmeta["authStatus"],
             "authLabel": zmeta["status"],
             "authUrl": zmeta["authUrl"],
-            "canConnect": False,
+            "allowManaged": allow_managed,
+            "allowDNS": bool(zmeta.get("allowDNS", False)),
+            "allowDefault": bool(zmeta.get("allowDefault", False)),
+            "allowGlobal": bool(zmeta.get("allowGlobal", False)),
+            "canConfigure": True,
+            "canConnect": not allow_managed,
             "canDisconnect": True,
-            "online": zmeta["authStatus"] == "authorized" and bool(zmeta["localIp"]),
+            "online": zmeta["authStatus"] == "authorized" and allow_managed and bool(zmeta["localIp"]),
             "localIp": zmeta["localIp"],
             "peers": [],
         })
@@ -1413,9 +1589,13 @@ def cmd_snapshot(
         "ztTokenConfigured": bool(zt_token),
         "ztError": zt_error,
         "vpnControl": {
-            "ztCli": bool(zt_bin),
+            "ztCli": bool(zt_bin or zt_service_reachable),
+            "ztServiceReachable": zt_service_reachable,
             "ztControlReady": zt_control_ready,
             "ztNeedsAuthToken": zt_needs_auth_token,
+            "ztLocalTokenConfigured": zt_local_tok_saved,
+            "ztNodeId": zt_node_id,
+            "ztVersion": zt_version,
             "tsCli": bool(ts_bin),
             "nbCli": bool(nb_bin),
             "nmCli": bool(nm_bin),
@@ -1549,6 +1729,48 @@ def cmd_clear_zt_token(token_path: str = ZT_TOKEN_PATH) -> dict[str, Any]:
     return {"ok": True, "ztTokenConfigured": False}
 
 
+def cmd_save_zt_local_token(
+    raw_stdin: str,
+    token_path: str = ZT_LOCAL_TOKEN_PATH,
+    verify: bool = True,
+    port: int = ZT_LOCAL_PORT,
+) -> dict[str, Any]:
+    tok = str(raw_stdin or "").strip()
+    if not ZT_LOCAL_TOKEN_RE.match(tok):
+        return {"ok": False, "error": "Enter a valid local ZeroTier authtoken (authtoken.secret)."}
+    node_id = ""
+    version = ""
+    if verify:
+        st, data, err = _zt_local_request("GET", "/status", tok, timeout=2.5, port=port)
+        if err or st != 200 or not isinstance(data, dict):
+            return {"ok": False, "error": err or "Local ZeroTier auth token verification failed."}
+        node_id, version = parse_zerotier_status(data)
+    try:
+        _write_zt_token(tok, token_path)
+    except OSError as exc:
+        return {"ok": False, "error": clean_text(str(exc), 140)}
+    return {
+        "ok": True,
+        "ztLocalTokenConfigured": True,
+        "ztNodeId": node_id,
+        "ztVersion": version,
+    }
+
+
+def cmd_clear_zt_local_token(token_path: str = ZT_LOCAL_TOKEN_PATH) -> dict[str, Any]:
+    try:
+        os.unlink(token_path)
+    except FileNotFoundError:
+        return {"ok": True, "ztLocalTokenConfigured": False}
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error": f"Could not delete local ZeroTier token: {clean_text(str(exc), 120)}",
+            "ztLocalTokenConfigured": bool(_read_private_secret(token_path, ZT_LOCAL_TOKEN_RE)),
+        }
+    return {"ok": True, "ztLocalTokenConfigured": False}
+
+
 def cmd_read_clipboard(
     kind: str = "zt-token",
     argv_override: list[str] | None = None,
@@ -1557,7 +1779,7 @@ def cmd_read_clipboard(
 ) -> dict[str, Any]:
     """Read a strictly validated VPN token, network ID, or setup key from clipboard with byte cap & deadline."""
     k = str(kind or "zt-token").strip().lower()
-    if k not in ("zt-token", "zt-nwid", "nb-key"):
+    if k not in ("zt-token", "zt-local-token", "zt-nwid", "nb-key"):
         return {"ok": False, "error": "Unsupported clipboard target."}
     cap = min(max_bytes, 64 if k == "zt-nwid" else 256)
     if argv_override is not None:
@@ -1580,6 +1802,10 @@ def cmd_read_clipboard(
         if not ZT_TOKEN_RE.match(val):
             return {"ok": False, "error": "Clipboard does not contain a valid ZeroTier API token."}
         return {"ok": True, "kind": k, "token": val, "value": val}
+    if k == "zt-local-token":
+        if not ZT_LOCAL_TOKEN_RE.match(val):
+            return {"ok": False, "error": "Clipboard does not contain a valid local ZeroTier authtoken."}
+        return {"ok": True, "kind": k, "value": val}
     if k == "zt-nwid":
         if not ZT_NETID_RE.match(val):
             return {"ok": False, "error": "Clipboard does not contain a valid 16-character ZeroTier Network ID."}
@@ -1598,17 +1824,35 @@ def cmd_read_zt_clipboard(
     return cmd_read_clipboard("zt-token", argv_override=argv_override, timeout=timeout, max_bytes=max_bytes)
 
 
-def _lookup_zt_network(zt_bin: str, nwid: str, runner: Any = _run_cmd) -> dict[str, Any] | None:
-    rc, out = runner([zt_bin, "-j", "listnetworks"], 2.0, 524288, True, None)
-    if rc != 0:
-        return None
-    for net in parse_zerotier_networks(out):
-        if net["networkId"] == nwid:
-            return net
+def _lookup_zt_network(
+    nwid: str,
+    zt_bin: str | None = None,
+    local_token: str = "",
+    port: int = ZT_LOCAL_PORT,
+    runner: Any = _run_cmd,
+) -> dict[str, Any] | None:
+    if local_token:
+        st, data, _ = _zt_local_request("GET", f"/network/{nwid}", local_token, timeout=2.0, port=port)
+        if st == 200 and isinstance(data, dict):
+            parsed = parse_zerotier_networks([data])
+            if parsed:
+                return parsed[0]
+    if zt_bin:
+        rc, out = runner([zt_bin, "-j", "listnetworks"], 2.0, 524288, True, None)
+        if rc == 0:
+            for net in parse_zerotier_networks(out):
+                if net["networkId"] == nwid:
+                    return net
     return None
 
 
-def cmd_vpn_join_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+def cmd_vpn_join_zt(
+    raw_stdin: str,
+    bin_path: str | None = None,
+    runner: Any = _run_cmd,
+    local_token: str | None = None,
+    port: int = ZT_LOCAL_PORT,
+) -> dict[str, Any]:
     try:
         payload = json.loads(raw_stdin or "{}")
     except ValueError:
@@ -1618,26 +1862,49 @@ def cmd_vpn_join_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = _
     nwid = str(payload.get("networkId") or "").strip().lower()
     if not ZT_NETID_RE.match(nwid):
         return {"ok": False, "error": "Enter a valid 16-character hex ZeroTier Network ID."}
+
+    tok = local_token if local_token is not None else _read_zt_local_token()[0]
     zt_bin = bin_path if bin_path is not None else shutil.which("zerotier-cli")
-    if not zt_bin:
-        return {"ok": False, "error": "zerotier-cli is not installed."}
-    rc, out = runner([zt_bin, "join", nwid], 6.0, 65536, True, None)
-    low = out.lower()
-    if rc != 0:
-        if "authtoken" in low or "permission" in low or "root" in low:
+    used_http = False
+    if tok and runner is _run_cmd:
+        st, _data, err = _zt_local_request("POST", f"/network/{nwid}", tok, body_obj={}, timeout=4.0, port=port)
+        if st in (200, 201):
+            used_http = True
+        elif st in (401, 403):
             return {
                 "ok": False,
                 "needsSetup": "zerotier",
-                "error": "ZeroTier CLI requires ~/.zeroTierOneAuthToken (0600) for unprivileged join/leave.",
+                "error": "Local ZeroTier auth token was rejected — paste a valid authtoken.secret.",
             }
-        return {"ok": False, "error": clean_text(out or "Failed to join ZeroTier network.", 140)}
+        elif not zt_bin:
+            return {"ok": False, "error": err or "Failed to join ZeroTier network."}
+    elif tok and local_token is not None:
+        st, _data, err = _zt_local_request("POST", f"/network/{nwid}", tok, body_obj={}, timeout=4.0, port=port)
+        if st in (200, 201):
+            used_http = True
+        else:
+            return {"ok": False, "error": err or "Failed to join ZeroTier network."}
+
+    if not used_http:
+        if not zt_bin:
+            return {"ok": False, "error": "zerotier-cli is not installed and no local ZeroTier token is configured."}
+        rc, out = runner([zt_bin, "join", nwid], 6.0, 65536, True, None)
+        low = out.lower()
+        if rc != 0:
+            if "authtoken" in low or "permission" in low or "root" in low:
+                return {
+                    "ok": False,
+                    "needsSetup": "zerotier",
+                    "error": "Paste your local ZeroTier authtoken (or copy authtoken.secret to ~/.zeroTierOneAuthToken) to enable unprivileged join/leave.",
+                }
+            return {"ok": False, "error": clean_text(out or "Failed to join ZeroTier network.", 140)}
 
     # Poll briefly so REQUESTING_CONFIGURATION settles to OK or ACCESS_DENIED when possible
-    net = _lookup_zt_network(zt_bin, nwid, runner=runner)
+    net = _lookup_zt_network(nwid, zt_bin=zt_bin, local_token=tok if used_http else "", port=port, runner=runner)
     deadline = time.monotonic() + 1.8
-    while net and net["authStatus"] == "pending" and time.monotonic() < deadline and runner is _run_cmd:
+    while net and net["authStatus"] == "pending" and time.monotonic() < deadline and runner is _run_cmd and local_token is None:
         time.sleep(0.35)
-        net = _lookup_zt_network(zt_bin, nwid, runner=runner)
+        net = _lookup_zt_network(nwid, zt_bin=zt_bin, local_token=tok if used_http else "", port=port, runner=runner)
 
     status = net["status"] if net else "REQUESTING_CONFIGURATION"
     auth_status = net["authStatus"] if net else "pending"
@@ -1652,7 +1919,13 @@ def cmd_vpn_join_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = _
     }
 
 
-def cmd_vpn_leave_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+def cmd_vpn_leave_zt(
+    raw_stdin: str,
+    bin_path: str | None = None,
+    runner: Any = _run_cmd,
+    local_token: str | None = None,
+    port: int = ZT_LOCAL_PORT,
+) -> dict[str, Any]:
     try:
         payload = json.loads(raw_stdin or "{}")
     except ValueError:
@@ -1662,9 +1935,20 @@ def cmd_vpn_leave_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = 
     nwid = str(payload.get("networkId") or "").strip().lower()
     if not ZT_NETID_RE.match(nwid):
         return {"ok": False, "error": "Invalid 16-character ZeroTier Network ID."}
+
+    tok = local_token if local_token is not None else _read_zt_local_token()[0]
     zt_bin = bin_path if bin_path is not None else shutil.which("zerotier-cli")
+    if tok and (runner is _run_cmd or local_token is not None):
+        st, _data, err = _zt_local_request("DELETE", f"/network/{nwid}", tok, timeout=4.0, port=port)
+        if st in (200, 204):
+            return {"ok": True, "provider": "zerotier", "networkId": nwid, "authStatus": "disconnected"}
+        if st in (401, 403):
+            return {"ok": False, "needsSetup": "zerotier", "error": "Local ZeroTier auth token was rejected."}
+        if not zt_bin or local_token is not None:
+            return {"ok": False, "error": err or "Failed to leave ZeroTier network."}
+
     if not zt_bin:
-        return {"ok": False, "error": "zerotier-cli is not installed."}
+        return {"ok": False, "error": "zerotier-cli is not installed and no local ZeroTier token is configured."}
     rc, out = runner([zt_bin, "leave", nwid], 6.0, 65536, True, None)
     low = out.lower()
     if rc != 0:
@@ -1672,10 +1956,77 @@ def cmd_vpn_leave_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = 
             return {
                 "ok": False,
                 "needsSetup": "zerotier",
-                "error": "ZeroTier CLI requires ~/.zeroTierOneAuthToken (0600) for unprivileged join/leave.",
+                "error": "Paste your local ZeroTier authtoken (or copy authtoken.secret to ~/.zeroTierOneAuthToken) to enable unprivileged join/leave.",
             }
         return {"ok": False, "error": clean_text(out or "Failed to leave ZeroTier network.", 140)}
-    return {"ok": True, "provider": "zerotier", "networkId": nwid}
+    return {"ok": True, "provider": "zerotier", "networkId": nwid, "authStatus": "disconnected"}
+
+
+def cmd_vpn_set_zt(
+    raw_stdin: str,
+    bin_path: str | None = None,
+    runner: Any = _run_cmd,
+    local_token: str | None = None,
+    port: int = ZT_LOCAL_PORT,
+) -> dict[str, Any]:
+    """Toggle one allow-listed ZeroTier network setting (allowManaged, allowDNS, allowDefault, allowGlobal)."""
+    try:
+        payload = json.loads(raw_stdin or "{}")
+    except ValueError:
+        return {"ok": False, "error": "Invalid JSON payload."}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Invalid payload."}
+    nwid = str(payload.get("networkId") or "").strip().lower()
+    if not ZT_NETID_RE.match(nwid):
+        return {"ok": False, "error": "Invalid 16-character ZeroTier Network ID."}
+    key = str(payload.get("key") or "").strip()
+    if key not in ZT_ALLOWED_OPTIONS:
+        return {"ok": False, "error": "Unsupported ZeroTier network setting."}
+    raw_val = payload.get("value")
+    if not isinstance(raw_val, bool):
+        return {"ok": False, "error": "ZeroTier setting value must be a boolean."}
+
+    tok = local_token if local_token is not None else _read_zt_local_token()[0]
+    zt_bin = bin_path if bin_path is not None else shutil.which("zerotier-cli")
+    if tok and (runner is _run_cmd or local_token is not None):
+        st, data, err = _zt_local_request("POST", f"/network/{nwid}", tok, body_obj={key: raw_val}, timeout=4.0, port=port)
+        if st == 200 and isinstance(data, dict):
+            parsed = parse_zerotier_networks([data])
+            net = parsed[0] if parsed else None
+            return {
+                "ok": True,
+                "provider": "zerotier",
+                "networkId": nwid,
+                "key": key,
+                "value": bool(net[key]) if net else raw_val,
+                "authStatus": net["authStatus"] if net else ("pending" if raw_val else "disconnected"),
+            }
+        if st in (401, 403):
+            return {"ok": False, "needsSetup": "zerotier", "error": "Local ZeroTier auth token was rejected."}
+        if not zt_bin or local_token is not None:
+            return {"ok": False, "error": err or "Failed to update ZeroTier network setting."}
+
+    if not zt_bin:
+        return {"ok": False, "error": "zerotier-cli is not installed and no local ZeroTier token is configured."}
+    rc, out = runner([zt_bin, "set", nwid, f"{key}={'1' if raw_val else '0'}"], 5.0, 65536, True, None)
+    low = out.lower()
+    if rc != 0:
+        if "authtoken" in low or "permission" in low or "root" in low:
+            return {
+                "ok": False,
+                "needsSetup": "zerotier",
+                "error": "Paste your local ZeroTier authtoken (or copy authtoken.secret to ~/.zeroTierOneAuthToken) to update network settings.",
+            }
+        return {"ok": False, "error": clean_text(out or "Failed to update ZeroTier network setting.", 140)}
+    net = _lookup_zt_network(nwid, zt_bin=zt_bin, runner=runner)
+    return {
+        "ok": True,
+        "provider": "zerotier",
+        "networkId": nwid,
+        "key": key,
+        "value": bool(net[key]) if net else raw_val,
+        "authStatus": net["authStatus"] if net else ("pending" if raw_val else "disconnected"),
+    }
 
 
 def cmd_vpn_ts_up(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
@@ -1711,6 +2062,13 @@ def cmd_vpn_ts_up(raw_stdin: str, bin_path: str | None = None, runner: Any = _ru
     if parsed:
         auth_status = parsed["authStatus"]
         auth_url = parsed["authUrl"] or auth_url
+        if auth_status == "disconnected":
+            return {
+                "ok": False,
+                "provider": "tailscale",
+                "authStatus": "disconnected",
+                "error": clean_text(out or "Tailscale remained disconnected.", 140),
+            }
         if rc != 0 and auth_status not in ("authorized", "needs_login", "unauthorized", "pending"):
             return {"ok": False, "error": clean_text(out or "Failed to connect Tailscale.", 140)}
         return {
@@ -1745,7 +2103,7 @@ def cmd_vpn_ts_down(bin_path: str | None = None, runner: Any = _run_cmd) -> dict
                 "error": "Tailscale needs operator permission for your user (configure tailscale --operator).",
             }
         return {"ok": False, "error": clean_text(out or "Failed to disconnect Tailscale.", 140)}
-    return {"ok": True, "provider": "tailscale"}
+    return {"ok": True, "provider": "tailscale", "authStatus": "disconnected"}
 
 
 def cmd_vpn_nb_up(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
@@ -1786,6 +2144,15 @@ def cmd_vpn_nb_up(raw_stdin: str, bin_path: str | None = None, runner: Any = _ru
     if parsed:
         auth_status = parsed["authStatus"]
         auth_url = parsed["authUrl"] or auth_url
+        if auth_status == "disconnected" and not auth_url:
+            return {
+                "ok": False,
+                "provider": "netbird",
+                "authStatus": "disconnected",
+                "error": clean_text(out or "NetBird remained disconnected.", 140),
+            }
+        if auth_status == "disconnected" and auth_url:
+            auth_status = "needs_login"
         if rc != 0 and auth_status not in ("authorized", "needs_login"):
             return {"ok": False, "error": clean_text(out or "Failed to connect NetBird.", 140)}
         return {
@@ -1813,7 +2180,7 @@ def cmd_vpn_nb_down(bin_path: str | None = None, runner: Any = _run_cmd) -> dict
     rc, out = runner([nb_bin, "down"], 5.0, 65536, True, None)
     if rc != 0:
         return {"ok": False, "error": clean_text(out or "Failed to disconnect NetBird.", 140)}
-    return {"ok": True, "provider": "netbird"}
+    return {"ok": True, "provider": "netbird", "authStatus": "disconnected"}
 
 
 def _cmd_vpn_wg(action: str, raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
@@ -1842,12 +2209,44 @@ def _cmd_vpn_wg(action: str, raw_stdin: str, bin_path: str | None = None, runner
     rc, out = runner([nm_bin, "connection", action, "uuid", uuid], 6.0, 65536, True, None)
     if rc != 0:
         return {"ok": False, "error": clean_text(out or f"Could not bring WireGuard profile {action}.", 140)}
+    # Re-verify post-action WireGuard state so UI only reports connected when confirmed active.
+    post_status = "disconnected" if action == "down" else "pending"
+    v_rc, v_out = runner([nm_bin, "-t", "-f", "NAME,UUID,TYPE,STATE,DEVICE", "connection", "show"], 2.0, 131072, False, None)
+    if v_rc == 0:
+        post_match = next((p for p in parse_nm_wireguard_profiles(v_out) if p["uuid"] == uuid), None)
+        if post_match is not None:
+            if action == "up":
+                if post_match["active"]:
+                    post_status = "authorized"
+                elif post_match["state"] == "activating":
+                    post_status = "pending"
+                else:
+                    return {
+                        "ok": False,
+                        "provider": "wireguard",
+                        "uuid": uuid,
+                        "authStatus": "disconnected",
+                        "error": f"WireGuard profile {match['name']} did not activate.",
+                    }
+            else:
+                if not post_match["active"] and post_match["state"] != "deactivating":
+                    post_status = "disconnected"
+                elif post_match["state"] == "deactivating":
+                    post_status = "pending"
+                else:
+                    return {
+                        "ok": False,
+                        "provider": "wireguard",
+                        "uuid": uuid,
+                        "authStatus": "authorized",
+                        "error": f"WireGuard profile {match['name']} is still active.",
+                    }
     return {
         "ok": True,
         "provider": "wireguard",
         "uuid": uuid,
         "name": match["name"],
-        "authStatus": "authorized" if action == "up" else "disconnected",
+        "authStatus": post_status,
     }
 
 
@@ -1878,12 +2277,15 @@ def main(argv: list[str]) -> int:
 
     sub.add_parser("save-zt-token")
     sub.add_parser("clear-zt-token")
+    sub.add_parser("save-zt-local-token")
+    sub.add_parser("clear-zt-local-token")
     sub.add_parser("read-zt-clipboard")
     p_clip = sub.add_parser("read-clipboard")
     p_clip.add_argument("--kind", default="zt-token")
 
     sub.add_parser("vpn-join-zt")
     sub.add_parser("vpn-leave-zt")
+    sub.add_parser("vpn-set-zt")
     sub.add_parser("vpn-ts-up")
     sub.add_parser("vpn-ts-down")
     sub.add_parser("vpn-nb-up")
@@ -1909,6 +2311,10 @@ def main(argv: list[str]) -> int:
         res = cmd_save_zt_token(sys.stdin.read(512))
     elif ns.cmd == "clear-zt-token":
         res = cmd_clear_zt_token()
+    elif ns.cmd == "save-zt-local-token":
+        res = cmd_save_zt_local_token(sys.stdin.read(512))
+    elif ns.cmd == "clear-zt-local-token":
+        res = cmd_clear_zt_local_token()
     elif ns.cmd == "read-zt-clipboard":
         res = cmd_read_zt_clipboard()
     elif ns.cmd == "read-clipboard":
@@ -1917,6 +2323,8 @@ def main(argv: list[str]) -> int:
         res = cmd_vpn_join_zt(sys.stdin.read(1024))
     elif ns.cmd == "vpn-leave-zt":
         res = cmd_vpn_leave_zt(sys.stdin.read(1024))
+    elif ns.cmd == "vpn-set-zt":
+        res = cmd_vpn_set_zt(sys.stdin.read(1024))
     elif ns.cmd == "vpn-ts-up":
         res = cmd_vpn_ts_up(sys.stdin.read(1024))
     elif ns.cmd == "vpn-ts-down":

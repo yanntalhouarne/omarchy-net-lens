@@ -205,7 +205,8 @@ function buildDemoState() {
       id: "mesh-zt0", kind: "zerotier", code: "ZT", name: "ZeroTier (homelab)", iface: "ztrfygvgqj",
       networkId: "8056c2e21c000001", targetId: "8056c2e21c000001",
       authStatus: "authorized", authLabel: "OK", authUrl: "",
-      canConnect: false, canDisconnect: true,
+      allowManaged: true, allowDNS: true, allowDefault: false, allowGlobal: false,
+      canConfigure: true, canConnect: false, canDisconnect: true,
       online: true, localIp: "10.243.219.151",
       peers: [
         { name: "pve-condo", ip: "10.243.223.105", online: true, latencyMs: 14 },
@@ -217,7 +218,8 @@ function buildDemoState() {
       id: "mesh-zt-unauth", kind: "zerotier", code: "ZT", name: "ZeroTier (office-lab)", iface: "ztk2x9ab10",
       networkId: "a84ac5c10a123456", targetId: "a84ac5c10a123456",
       authStatus: "unauthorized", authLabel: "ACCESS_DENIED", authUrl: "https://my.zerotier.com/network/a84ac5c10a123456",
-      canConnect: false, canDisconnect: true,
+      allowManaged: true, allowDNS: false, allowDefault: false, allowGlobal: false,
+      canConfigure: true, canConnect: false, canDisconnect: true,
       online: false, localIp: "",
       peers: []
     },
@@ -257,8 +259,12 @@ function buildDemoState() {
   return {
     vpnControl: {
       ztCli: true,
+      ztServiceReachable: true,
       ztControlReady: true,
       ztNeedsAuthToken: false,
+      ztLocalTokenConfigured: true,
+      ztNodeId: "a1b2c3d4e5",
+      ztVersion: "1.16.2",
       tsCli: true,
       nbCli: true,
       nmCli: true,

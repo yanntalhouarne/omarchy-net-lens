@@ -6,7 +6,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HELPER_PATH = Path(__file__).resolve().parent.parent / "helpers" / "net_helper.py"
@@ -221,6 +223,10 @@ class NetHelperTest(unittest.TestCase):
         self.assertFalse(bad_nwid["ok"])
         good_nbk = NH.cmd_read_clipboard("nb-key", argv_override=[sys.executable, "-c", "print('A1B2C3D4-E5F6-7890')"])
         self.assertTrue(good_nbk["ok"], good_nbk)
+        good_zloc = NH.cmd_read_clipboard("zt-local-token", argv_override=[sys.executable, "-c", "print('abcd1234efgh5678ijkl9012')"])
+        self.assertTrue(good_zloc["ok"], good_zloc)
+        bad_zloc = NH.cmd_read_clipboard("zt-local-token", argv_override=[sys.executable, "-c", "print('bad token with spaces')"])
+        self.assertFalse(bad_zloc["ok"])
 
     def test_vpn_parsers_and_unprivileged_vpn_actions(self):
         # 1. ZeroTier network parser distinguishes OK vs ACCESS_DENIED
@@ -297,11 +303,23 @@ class NetHelperTest(unittest.TestCase):
         self.assertTrue(wg_profs[0]["active"])
 
         nm_calls = []
+        wg_state = {"active": True, "state": "activated"}
 
         def nm_runner(argv, timeout, max_bytes, merge_stderr, extra_env):
             nm_calls.append(argv)
             if "show" in argv:
-                return 0, nm_out
+                st = wg_state["state"]
+                dev = "wg0" if wg_state["active"] else "--"
+                return 0, "\n".join([
+                    f"Home\\:WG:11111111-2222-3333-4444-555555555555:wireguard:{st}:{dev}",
+                    "CorpWiFi:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:802-11-wireless:activated:wlan0",
+                ])
+            if "down" in argv:
+                wg_state["active"] = False
+                wg_state["state"] = ""
+                return 0, "Connection successfully deactivated"
+            wg_state["active"] = True
+            wg_state["state"] = "activated"
             return 0, "Connection successfully activated"
 
         # Attempting to disconnect Wi-Fi UUID via WireGuard endpoint MUST BE REFUSED!
@@ -319,7 +337,260 @@ class NetHelperTest(unittest.TestCase):
             runner=nm_runner,
         )
         self.assertTrue(wg_ok["ok"], wg_ok)
-        self.assertEqual(nm_calls[-1][-2:], ["uuid", "11111111-2222-3333-4444-555555555555"])
+        self.assertEqual(wg_ok["authStatus"], "disconnected")
+        self.assertEqual(nm_calls[2][-2:], ["uuid", "11111111-2222-3333-4444-555555555555"])
+
+    def test_vpn_readiness_guards_never_report_connected_when_pending_or_disconnected(self):
+        # 1. Tailscale: confirmed Running -> authorized
+        def ts_running(argv, timeout, max_bytes, merge_stderr, extra_env):
+            if "up" in argv:
+                return 0, ""
+            return 0, json.dumps({"BackendState": "Running", "Self": {"TailscaleIPs": ["100.88.1.1"]}, "Peer": {}})
+
+        r_ok = NH.cmd_vpn_ts_up("{}", bin_path="/usr/bin/tailscale", runner=ts_running)
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(r_ok["authStatus"], "authorized")
+
+        # 2. Tailscale: status probe reports Stopped (disconnected) -> ok=False
+        def ts_stopped(argv, timeout, max_bytes, merge_stderr, extra_env):
+            if "up" in argv:
+                return 0, ""
+            return 0, json.dumps({"BackendState": "Stopped", "Self": {"TailscaleIPs": []}})
+
+        r_disc = NH.cmd_vpn_ts_up("{}", bin_path="/usr/bin/tailscale", runner=ts_stopped)
+        self.assertFalse(r_disc["ok"])
+        self.assertEqual(r_disc["authStatus"], "disconnected")
+
+        # 3. Tailscale: status probe unavailable (unknown readiness) -> pending, NEVER authorized
+        def ts_probe_fail(argv, timeout, max_bytes, merge_stderr, extra_env):
+            if "up" in argv:
+                return 0, ""
+            return 1, "daemon warming up"
+
+        r_pend = NH.cmd_vpn_ts_up("{}", bin_path="/usr/bin/tailscale", runner=ts_probe_fail)
+        self.assertTrue(r_pend["ok"])
+        self.assertEqual(r_pend["authStatus"], "pending")
+
+        # 4. NetBird: status probe reports disconnected without login URL -> ok=False
+        def nb_disc(argv, timeout, max_bytes, merge_stderr, extra_env):
+            if "up" in argv:
+                return 0, ""
+            return 0, json.dumps({"netbirdIp": "", "management": {"connected": False, "error": ""}})
+
+        nb_fail = NH.cmd_vpn_nb_up("{}", bin_path="/usr/bin/netbird", runner=nb_disc)
+        self.assertFalse(nb_fail["ok"])
+        self.assertEqual(nb_fail["authStatus"], "disconnected")
+
+        # 5. NetBird: status probe fails -> pending, NEVER authorized
+        def nb_probe_fail(argv, timeout, max_bytes, merge_stderr, extra_env):
+            if "up" in argv:
+                return 0, ""
+            return 1, "status unavailable"
+
+        nb_pend = NH.cmd_vpn_nb_up("{}", bin_path="/usr/bin/netbird", runner=nb_probe_fail)
+        self.assertTrue(nb_pend["ok"])
+        self.assertEqual(nb_pend["authStatus"], "pending")
+
+        # 6. WireGuard: post-up verification differentiates activated / activating / inactive
+        wg_uuid = "11111111-2222-3333-4444-555555555555"
+
+        def make_wg_runner(post_state, post_dev):
+            seen = {"n": 0}
+
+            def _run(argv, timeout, max_bytes, merge_stderr, extra_env):
+                if "show" in argv:
+                    seen["n"] += 1
+                    if seen["n"] == 1:
+                        return 0, f"HomeWG:{wg_uuid}:wireguard::--"
+                    return 0, f"HomeWG:{wg_uuid}:wireguard:{post_state}:{post_dev}"
+                return 0, "ok"
+
+            return _run
+
+        wg_act = NH.cmd_vpn_wg_up(json.dumps({"uuid": wg_uuid}), bin_path="/usr/bin/nmcli", runner=make_wg_runner("activated", "wg0"))
+        self.assertTrue(wg_act["ok"])
+        self.assertEqual(wg_act["authStatus"], "authorized")
+
+        wg_ing = NH.cmd_vpn_wg_up(json.dumps({"uuid": wg_uuid}), bin_path="/usr/bin/nmcli", runner=make_wg_runner("activating", "wg0"))
+        self.assertTrue(wg_ing["ok"])
+        self.assertEqual(wg_ing["authStatus"], "pending")
+
+        wg_dead = NH.cmd_vpn_wg_up(json.dumps({"uuid": wg_uuid}), bin_path="/usr/bin/nmcli", runner=make_wg_runner("", "--"))
+        self.assertFalse(wg_dead["ok"])
+        self.assertEqual(wg_dead["authStatus"], "disconnected")
+
+    def test_zerotier_local_api_token_node_id_pause_and_options(self):
+        # Verify allowManaged=False parses as paused/disconnected
+        paused = NH.parse_zerotier_networks([{
+            "id": "8056c2e21c000001",
+            "name": "homelab",
+            "status": "OK",
+            "portDeviceName": "zt0",
+            "assignedAddresses": ["10.243.1.2/16"],
+            "allowManaged": False,
+            "allowDNS": True,
+            "allowDefault": False,
+            "allowGlobal": False,
+        }])
+        self.assertEqual(len(paused), 1)
+        self.assertEqual(paused[0]["authStatus"], "disconnected")
+        self.assertFalse(paused[0]["allowManaged"])
+        self.assertTrue(paused[0]["allowDNS"])
+
+        # Local loopback mock ZeroTier One service API
+        expected_tok = "localztsecret1234567890"
+        state = {
+            "networks": {
+                "8056c2e21c000001": {
+                    "id": "8056c2e21c000001",
+                    "name": "homelab",
+                    "status": "OK",
+                    "portDeviceName": "zt0",
+                    "assignedAddresses": ["10.243.1.2/16"],
+                    "allowManaged": True,
+                    "allowDNS": False,
+                    "allowDefault": False,
+                    "allowGlobal": False,
+                }
+            }
+        }
+
+        class MockZTHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _auth_ok(self) -> bool:
+                return self.headers.get("X-ZT1-Auth") == expected_tok
+
+            def _send(self, code: int, obj: object) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if not self._auth_ok():
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                if self.path == "/status":
+                    self._send(200, {"address": "a1b2c3d4e5", "version": "1.16.2", "online": True})
+                    return
+                if self.path == "/network":
+                    self._send(200, list(state["networks"].values()))
+                    return
+                if self.path.startswith("/network/"):
+                    nwid = self.path.split("/")[-1]
+                    net = state["networks"].get(nwid)
+                    if net:
+                        self._send(200, net)
+                    else:
+                        self._send(404, {})
+                    return
+                self._send(404, {})
+
+            def do_POST(self):
+                if not self._auth_ok():
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}") if length else {}
+                if self.path.startswith("/network/"):
+                    nwid = self.path.split("/")[-1]
+                    net = state["networks"].setdefault(nwid, {
+                        "id": nwid,
+                        "name": "joined-net",
+                        "status": "ACCESS_DENIED",
+                        "portDeviceName": "zt9",
+                        "assignedAddresses": [],
+                        "allowManaged": True,
+                        "allowDNS": False,
+                        "allowDefault": False,
+                        "allowGlobal": False,
+                    })
+                    for k, v in body.items():
+                        if k in NH.ZT_ALLOWED_OPTIONS:
+                            net[k] = bool(v)
+                    self._send(200, net)
+                    return
+                self._send(404, {})
+
+            def do_DELETE(self):
+                if not self._auth_ok():
+                    self._send(401, {"error": "unauthorized"})
+                    return
+                if self.path.startswith("/network/"):
+                    nwid = self.path.split("/")[-1]
+                    state["networks"].pop(nwid, None)
+                    self._send(200, {})
+                    return
+                self._send(404, {})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockZTHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                ltok_path = os.path.join(td, "zerotier-local.token")
+                # Bad token fails verification against /status
+                bad_save = NH.cmd_save_zt_local_token("wrongtoken123456", token_path=ltok_path, verify=True, port=port)
+                self.assertFalse(bad_save["ok"])
+                self.assertFalse(os.path.exists(ltok_path))
+
+                # Valid token verifies against /status, returns Node ID, and saves with 0600
+                good_save = NH.cmd_save_zt_local_token(expected_tok, token_path=ltok_path, verify=True, port=port)
+                self.assertTrue(good_save["ok"], good_save)
+                self.assertEqual(good_save["ztNodeId"], "a1b2c3d4e5")
+                self.assertEqual(good_save["ztVersion"], "1.16.2")
+                self.assertEqual(stat.S_IMODE(os.stat(ltok_path).st_mode), 0o600)
+
+                # Clear token removes file
+                clr = NH.cmd_clear_zt_local_token(ltok_path)
+                self.assertTrue(clr["ok"])
+                self.assertFalse(os.path.exists(ltok_path))
+
+            # Join new network over local HTTP API
+            j = NH.cmd_vpn_join_zt(json.dumps({"networkId": "b1b2c3d4e5f60708"}), bin_path="", local_token=expected_tok, port=port)
+            self.assertTrue(j["ok"], j)
+            self.assertEqual(j["authStatus"], "unauthorized")
+            self.assertEqual(j["authUrl"], "https://my.zerotier.com/network/b1b2c3d4e5f60708")
+
+            # Toggle allowDNS and soft-pause allowManaged via local HTTP API
+            s_dns = NH.cmd_vpn_set_zt(
+                json.dumps({"networkId": "8056c2e21c000001", "key": "allowDNS", "value": True}),
+                bin_path="", local_token=expected_tok, port=port,
+            )
+            self.assertTrue(s_dns["ok"], s_dns)
+            self.assertTrue(s_dns["value"])
+            self.assertTrue(state["networks"]["8056c2e21c000001"]["allowDNS"])
+
+            s_pause = NH.cmd_vpn_set_zt(
+                json.dumps({"networkId": "8056c2e21c000001", "key": "allowManaged", "value": False}),
+                bin_path="", local_token=expected_tok, port=port,
+            )
+            self.assertTrue(s_pause["ok"], s_pause)
+            self.assertFalse(s_pause["value"])
+            self.assertEqual(s_pause["authStatus"], "disconnected")
+
+            # Disallowed key or non-boolean value MUST be rejected
+            self.assertFalse(NH.cmd_vpn_set_zt(
+                json.dumps({"networkId": "8056c2e21c000001", "key": "evilKey", "value": True}),
+                bin_path="", local_token=expected_tok, port=port,
+            )["ok"])
+            self.assertFalse(NH.cmd_vpn_set_zt(
+                json.dumps({"networkId": "8056c2e21c000001", "key": "allowDNS", "value": "true"}),
+                bin_path="", local_token=expected_tok, port=port,
+            )["ok"])
+
+            # Leave network over local HTTP API
+            lv = NH.cmd_vpn_leave_zt(json.dumps({"networkId": "b1b2c3d4e5f60708"}), bin_path="", local_token=expected_tok, port=port)
+            self.assertTrue(lv["ok"], lv)
+            self.assertNotIn("b1b2c3d4e5f60708", state["networks"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
