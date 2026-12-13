@@ -28,11 +28,15 @@ BarWidget {
   property var wolDevicesList: []
   property var lanNeighborsList: []
   property var probesList: []
-  property var summaryInfo: ({ meshesOnline: 0, meshesTotal: 0, meshCodes: [], peersOnline: 0, hasLink: false, primaryIp: "", primaryIface: "" })
+  property var summaryInfo: ({ meshesOnline: 0, meshesTotal: 0, unauthMeshes: 0, meshCodes: [], peersOnline: 0, hasLink: false, primaryIp: "", primaryIface: "" })
+  property var vpnControlInfo: ({ ztCli: false, ztControlReady: false, ztNeedsAuthToken: false, tsCli: false, nbCli: false, nmCli: false, wgProfiles: [] })
 
   property bool loadingSnapshot: false
   property bool probingLatency: false
   property bool wakingDevice: false
+  property bool vpnBusy: false
+  property string vpnAuthUrl: ""
+  property string vpnAuthProvider: ""
   property bool ztTokenConfigured: false
   property bool ztSuppressed: false
   property bool savingZtToken: false
@@ -50,6 +54,7 @@ BarWidget {
   readonly property var effectiveLanNeighbors: (demoMode && demoData) ? demoData.lanNeighbors : lanNeighborsList
   readonly property var effectiveProbes: (demoMode && demoData) ? demoData.probes : probesList
   readonly property var effectiveSummary: (demoMode && demoData) ? demoData.summary : summaryInfo
+  readonly property var effectiveVpnControl: (demoMode && demoData && demoData.vpnControl) ? demoData.vpnControl : vpnControlInfo
 
   readonly property string healthState: Model.computeHealthState(effectiveSummary)
   readonly property string barBadgeText: Model.formatBarBadge(effectiveSummary)
@@ -100,6 +105,7 @@ BarWidget {
 
   function close() {
     popupOpen = false
+    panel.clearSecretInputs()
   }
 
   function refreshSnapshot(withProbe, forcePublicFallback) {
@@ -184,13 +190,56 @@ BarWidget {
     rmWolProc.running = true
   }
 
-  function pasteZtToken() {
+  function pasteClipboard(kind) {
     if (demoMode || pasteZtProc.running) return
+    var k = String(kind || "zt-token")
     lastError = ""
     pasteZtProc.buf = ""
-    pasteZtProc.command = ["python3", "-B", helperPath, "read-zt-clipboard"]
+    pasteZtProc.reqKind = k
+    pasteZtProc.command = ["python3", "-B", helperPath, "read-clipboard", "--kind", k]
     pasteZtProc.running = true
     pasteZtWatchdog.restart()
+  }
+
+  function pasteZtToken() {
+    pasteClipboard("zt-token")
+  }
+
+  function runVpnAction(action, payloadObj) {
+    var act = String(action || "").trim()
+    if (!act) return
+    if (demoMode) {
+      _showToast(strings.t("toast.vpnDone"), false)
+      return
+    }
+    if (vpnBusy || vpnProc.running) return
+    vpnBusy = true
+    lastError = ""
+    vpnAuthUrl = ""
+    vpnAuthProvider = ""
+    vpnProc.buf = ""
+    vpnProc.reqAction = act
+    var hasBody = act !== "vpn-ts-down" && act !== "vpn-nb-down"
+    if (hasBody) {
+      vpnProc.payload = JSON.stringify(payloadObj || {})
+      vpnProc.stdinEnabled = true
+    } else {
+      vpnProc.payload = ""
+      vpnProc.stdinEnabled = false
+    }
+    vpnProc.command = ["python3", "-B", helperPath, act]
+    vpnProc.running = true
+    vpnWatchdog.restart()
+  }
+
+  function openAuthUrl(rawUrl) {
+    var safe = Model.sanitizeHttpsUrl(rawUrl)
+    if (!safe) return
+    if (demoMode) {
+      _showToast(safe, false)
+      return
+    }
+    Quickshell.execDetached(["xdg-open", safe])
   }
 
   function saveZtToken(rawTok) {
@@ -250,8 +299,15 @@ BarWidget {
   Component.onDestruction: {
     snapshotWatchdog.stop()
     pasteZtWatchdog.stop()
+    vpnWatchdog.stop()
+    postVpnRefreshTimer.stop()
     if (snapshotProc.running) snapshotProc.running = false
     if (pasteZtProc.running) pasteZtProc.running = false
+    if (vpnProc.running) {
+      vpnProc.payload = ""
+      vpnProc.stdinEnabled = false
+      vpnProc.running = false
+    }
     if (saveWolProc.running) {
       saveWolProc.payload = ""
       saveWolProc.stdinEnabled = false
@@ -320,6 +376,7 @@ BarWidget {
         root.lanNeighborsList = d.lanNeighbors || []
         if (d.probes && d.probes.length > 0) root.probesList = d.probes
         if (d.summary) root.summaryInfo = d.summary
+        if (d.vpnControl) root.vpnControlInfo = d.vpnControl
         root.ztTokenConfigured = Boolean(d.ztTokenConfigured)
         root.lastError = String(d.ztError || "")
       } catch (e) {}
@@ -404,17 +461,100 @@ BarWidget {
   Process {
     id: pasteZtProc
     property string buf: ""
+    property string reqKind: "zt-token"
     stdout: SplitParser { onRead: function(line) { pasteZtProc.buf += line } }
     onExited: function(code) {
       pasteZtWatchdog.stop()
       var d = null
       try { d = JSON.parse(pasteZtProc.buf || "{}") } catch (e) {}
-      if (code === 0 && d && d.ok && d.token) {
+      var val = d ? String(d.value || d.token || "") : ""
+      if (code === 0 && d && d.ok && val) {
         root.lastError = ""
-        root.pastedZtToken = ""
-        root.pastedZtToken = String(d.token)
+        if (pasteZtProc.reqKind === "zt-token") {
+          root.pastedZtToken = ""
+          root.pastedZtToken = val
+        }
+        panel.applyPastedClipboard(pasteZtProc.reqKind, val)
       } else {
         root.lastError = (d && d.error) ? String(d.error) : strings.t("error.invalidZtToken")
+      }
+    }
+  }
+
+  Timer {
+    id: vpnWatchdog
+    interval: 14000
+    onTriggered: {
+      if (vpnProc.running) {
+        vpnProc.payload = ""
+        vpnProc.stdinEnabled = false
+        vpnProc.running = false
+        vpnProc.buf = ""
+        root.vpnBusy = false
+        root.lastError = strings.t("error.requestFailed")
+      }
+    }
+  }
+
+  Timer {
+    id: postVpnRefreshTimer
+    interval: 2200
+    onTriggered: root.refreshSnapshot(false)
+  }
+
+  Process {
+    id: vpnProc
+    property string buf: ""
+    property string payload: ""
+    property string reqAction: ""
+    onStarted: {
+      if (stdinEnabled && payload) {
+        write(payload)
+        payload = ""
+        stdinEnabled = false
+      }
+    }
+    stdout: SplitParser { onRead: function(line) { vpnProc.buf += line } }
+    onExited: function(code) {
+      vpnWatchdog.stop()
+      root.vpnBusy = false
+      var raw = vpnProc.buf
+      vpnProc.buf = ""
+      var d = null
+      try { d = JSON.parse(raw || "{}") } catch (e) {}
+      if (code === 0 && d && d.ok) {
+        root.lastError = ""
+        var safeUrl = Model.sanitizeHttpsUrl(d.authUrl || "")
+        if (safeUrl) {
+          root.vpnAuthUrl = safeUrl
+          root.vpnAuthProvider = String(d.provider || "")
+        }
+        var act = vpnProc.reqAction
+        var ast = String(d.authStatus || "")
+        if (act === "vpn-join-zt") {
+          if (ast === "authorized") root._showToast(strings.t("toast.ztJoinedAuth").arg(d.name || d.networkId || ""), false)
+          else if (ast === "unauthorized") root._showToast(strings.t("toast.ztJoinedUnauth").arg(d.networkId || ""), true)
+          else root._showToast(strings.t("toast.ztJoinedPending").arg(d.networkId || ""), false)
+        } else if (act === "vpn-leave-zt") {
+          root._showToast(strings.t("toast.ztLeft").arg(d.networkId || ""), false)
+        } else if (ast === "needs_login") {
+          root._showToast(strings.t("toast.vpnNeedsLogin"), true)
+        } else if (ast === "unauthorized") {
+          root._showToast(strings.t("toast.vpnUnauth"), true)
+        } else if (act === "vpn-ts-down" || act === "vpn-nb-down" || act === "vpn-wg-down") {
+          root._showToast(strings.t("toast.vpnDisconnected"), false)
+        } else {
+          root._showToast(strings.t("toast.vpnConnected"), false)
+        }
+        panel.onVpnActionCompleted(act, d)
+        root.refreshSnapshot(false)
+        if (act === "vpn-join-zt" || act === "vpn-ts-up" || act === "vpn-nb-up" || act === "vpn-wg-up") {
+          postVpnRefreshTimer.restart()
+        }
+      } else {
+        var msg = (d && d.error) ? String(d.error) : strings.t("error.requestFailed")
+        root.lastError = msg
+        root._showToast(msg, true)
       }
     }
   }
@@ -577,9 +717,13 @@ BarWidget {
       lanNeighborsList: root.effectiveLanNeighbors
       probesList: root.effectiveProbes
       summaryInfo: root.effectiveSummary
+      vpnControlInfo: root.effectiveVpnControl
       loadingSnapshot: root.loadingSnapshot
       probingLatency: root.probingLatency
       wakingDevice: root.wakingDevice
+      vpnBusy: root.vpnBusy
+      vpnAuthUrl: root.vpnAuthUrl
+      vpnAuthProvider: root.vpnAuthProvider
       ztTokenConfigured: root.ztTokenConfigured
       savingZtToken: root.savingZtToken
       pastedZtToken: root.pastedZtToken
@@ -595,8 +739,11 @@ BarWidget {
       onSaveWolRequested: function(nm, mc, ip) { root.saveWolDevice(nm, mc, ip) }
       onRemoveWolRequested: function(id, nm) { root.removeWolDevice(id, nm) }
       onPasteZtTokenRequested: root.pasteZtToken()
+      onPasteClipboardRequested: function(kind) { root.pasteClipboard(kind) }
       onSaveZtTokenRequested: function(tok) { root.saveZtToken(tok) }
       onClearZtTokenRequested: root.clearZtToken()
+      onVpnActionRequested: function(act, payload) { root.runVpnAction(act, payload) }
+      onOpenAuthUrlRequested: function(u) { root.openAuthUrl(u) }
       onCopyRequested: function(txt) { root.copyValue(txt) }
     }
   }

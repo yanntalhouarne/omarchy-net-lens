@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.yanntalhouarne.net-lens",
   "name": "NetLens",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "Yann Talhouarne",
   "license": "MIT",
-  "description": "Unified mesh VPN, LAN & Wake-on-LAN cockpit for Omarchy: ZeroTier, Tailscale, NetBird, WireGuard, live peer latency, interfaces & DNS, and 1-click Wake-on-LAN",
+  "description": "Unified mesh VPN, LAN & Wake-on-LAN cockpit for Omarchy: connect & monitor ZeroTier, Tailscale/Headscale, NetBird & WireGuard with live authorization status, peer latency, interfaces & DNS, and 1-click Wake-on-LAN",
   "homepage": "https://github.com/yanntalhouarne/omarchy-net-lens",
   "repository": "https://github.com/yanntalhouarne/omarchy-net-lens",
   "kinds": [

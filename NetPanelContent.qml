@@ -21,11 +21,15 @@ Item {
   property var wolDevicesList: []
   property var lanNeighborsList: []
   property var probesList: []
-  property var summaryInfo: ({ meshesOnline: 0, meshesTotal: 0, meshCodes: [], peersOnline: 0, hasLink: false, primaryIp: "", primaryIface: "" })
+  property var summaryInfo: ({ meshesOnline: 0, meshesTotal: 0, unauthMeshes: 0, meshCodes: [], peersOnline: 0, hasLink: false, primaryIp: "", primaryIface: "" })
+  property var vpnControlInfo: ({ ztCli: false, ztControlReady: false, ztNeedsAuthToken: false, tsCli: false, nbCli: false, nmCli: false, wgProfiles: [] })
 
   property bool loadingSnapshot: false
   property bool probingLatency: false
   property bool wakingDevice: false
+  property bool vpnBusy: false
+  property string vpnAuthUrl: ""
+  property string vpnAuthProvider: ""
   property bool ztTokenConfigured: false
   property bool savingZtToken: false
   property string pastedZtToken: ""
@@ -36,6 +40,8 @@ Item {
   // Local state
   property bool showAddWol: false
   property bool showZtTokenBox: false
+  property bool showConnectVpn: false
+  property string connectProvider: "zerotier" // "zerotier" | "tailscale" | "netbird" | "wireguard"
   property string armedKey: ""
 
   signal tabSelected(string tab)
@@ -46,8 +52,11 @@ Item {
   signal saveWolRequested(string nameVal, string macVal, string ipVal)
   signal removeWolRequested(string devId, string devName)
   signal pasteZtTokenRequested()
+  signal pasteClipboardRequested(string kind)
   signal saveZtTokenRequested(string tokenVal)
   signal clearZtTokenRequested()
+  signal vpnActionRequested(string action, var payload)
+  signal openAuthUrlRequested(string url)
   signal copyRequested(string text)
 
   implicitWidth: Style.space(544)
@@ -107,6 +116,75 @@ Item {
     ztTokenInput.text = ""
   }
 
+  function _authColor(authStatus) {
+    var tier = Model.authStatusTier(authStatus)
+    if (tier === "ok") return popup.okCol
+    if (tier === "warn") return popup.warnCol
+    if (tier === "accent") return popup.accent
+    if (tier === "crit") return popup.critCol
+    return popup.muted
+  }
+
+  function _pickDefaultProvider() {
+    var vc = popup.vpnControlInfo || {}
+    if (vc.ztCli) return "zerotier"
+    if (vc.tsCli) return "tailscale"
+    if (vc.nbCli) return "netbird"
+    if (vc.nmCli) return "wireguard"
+    return "zerotier"
+  }
+
+  function _findMeshByKind(kind) {
+    var list = Model.toArray(popup.meshesList)
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].kind === kind) return list[i]
+    }
+    return null
+  }
+
+  function applyPastedClipboard(kind, val) {
+    var s = String(val || "")
+    if (kind === "zt-token") ztTokenInput.text = s.slice(0, 128)
+    else if (kind === "zt-nwid") ztNetIdInput.text = s.slice(0, 16)
+    else if (kind === "nb-key") nbSetupKeyInput.text = s.slice(0, 128)
+  }
+
+  function clearSecretInputs() {
+    ztTokenInput.text = ""
+    nbSetupKeyInput.text = ""
+  }
+
+  function onVpnActionCompleted(action, data) {
+    if (action === "vpn-join-zt") {
+      ztNetIdInput.text = ""
+      if (!data || data.authStatus === "authorized") showConnectVpn = false
+    } else if (action === "vpn-nb-up") {
+      nbSetupKeyInput.text = ""
+    }
+  }
+
+  function _submitJoinZt() {
+    if (popup.vpnBusy) return
+    var nwid = Model.normalizeZtNetworkId(ztNetIdInput.text)
+    if (!nwid) {
+      popup.vpnActionRequested("vpn-join-zt", { networkId: ztNetIdInput.text.trim() })
+      return
+    }
+    popup.vpnActionRequested("vpn-join-zt", { networkId: nwid })
+  }
+
+  onMeshesListChanged: {
+    if (armedKey && !Model.isArmedVpnKeyValid(armedKey, meshesList)) {
+      armedKey = ""
+      armTimer.stop()
+    }
+  }
+
+  onActiveTabChanged: {
+    armedKey = ""
+    armTimer.stop()
+  }
+
   onPastedZtTokenChanged: {
     if (pastedZtToken) ztTokenInput.text = pastedZtToken
   }
@@ -130,7 +208,9 @@ Item {
     focus: true
     Keys.onPressed: function(event) {
       if (event.key === Qt.Key_Escape) {
-        if (popup.showZtTokenBox) {
+        if (popup.showConnectVpn) {
+          popup.showConnectVpn = false
+        } else if (popup.showZtTokenBox) {
           popup.showZtTokenBox = false
         } else if (popup.showAddWol) {
           popup.showAddWol = false
@@ -142,7 +222,9 @@ Item {
         event.accepted = true
         return
       }
-      if (wolNameInput.activeFocus || wolMacInput.activeFocus || wolIpInput.activeFocus || ztTokenInput.activeFocus) return
+      if (wolNameInput.activeFocus || wolMacInput.activeFocus || wolIpInput.activeFocus
+          || ztTokenInput.activeFocus || ztNetIdInput.activeFocus || tsServerInput.activeFocus
+          || nbSetupKeyInput.activeFocus || nbMgmtInput.activeFocus) return
       if (event.key === Qt.Key_R) {
         popup.refreshRequested(true)
         event.accepted = true
@@ -321,6 +403,542 @@ Item {
       width: parent.width
       spacing: Style.space(6)
 
+      // Top Mesh & VPN Action Bar
+      RowLayout {
+        width: parent.width
+        spacing: Style.space(6)
+
+        PlainText {
+          text: strings.t("meshes.sectionTitle")
+          color: popup.muted
+          font.family: Style.font.family
+          font.pixelSize: Math.max(9, Style.font.caption - 1)
+          font.bold: true
+          Layout.fillWidth: true
+        }
+
+        // Opt-in ZeroTier Central API token toggle
+        Button {
+          visible: Boolean((popup.vpnControlInfo && popup.vpnControlInfo.ztCli) || popup._findMeshByKind("zerotier") !== null)
+          text: popup.ztTokenConfigured ? strings.t("meshes.ztNamesOn") : strings.t("meshes.ztNames")
+          fontSize: Math.max(9, Style.font.caption - 1)
+          bordered: true
+          horizontalPadding: Style.space(7)
+          verticalPadding: Style.space(2)
+          foreground: popup.showZtTokenBox || popup.ztTokenConfigured ? popup.accent : popup.muted
+          accent: popup.accent
+          onClicked: {
+            popup.showZtTokenBox = !popup.showZtTokenBox
+            if (popup.showZtTokenBox) {
+              popup.showConnectVpn = false
+              Qt.callLater(function() { ztTokenInput.forceActiveFocus() })
+            }
+          }
+        }
+
+        // Connect / Join VPN Drawer Toggle
+        Button {
+          text: popup.vpnBusy ? strings.t("vpn.working") : strings.t("vpn.connectBtn")
+          iconText: "󰐕"
+          fontSize: Math.max(9, Style.font.caption - 1)
+          iconSize: Style.font.caption
+          bordered: true
+          horizontalPadding: Style.space(8)
+          verticalPadding: Style.space(2)
+          foreground: popup.showConnectVpn ? popup.accent : popup.fg
+          accent: popup.accent
+          enabled: !popup.vpnBusy
+          onClicked: {
+            popup.showConnectVpn = !popup.showConnectVpn
+            if (popup.showConnectVpn) {
+              popup.showZtTokenBox = false
+              popup.connectProvider = popup._pickDefaultProvider()
+              if (popup.connectProvider === "zerotier") Qt.callLater(function() { ztNetIdInput.forceActiveFocus() })
+            }
+          }
+        }
+      }
+
+      // Inline Connect / Join VPN Drawer (ZeroTier, Tailscale, NetBird, WireGuard via NetworkManager)
+      Rectangle {
+        visible: popup.showConnectVpn
+        width: parent.width
+        implicitHeight: visible ? (vpnDrawerCol.implicitHeight + Style.space(16)) : 0
+        radius: popup._cardRadius()
+        color: Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.08)
+        border.width: Style.spacing.hairline
+        border.color: Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.42)
+
+        Column {
+          id: vpnDrawerCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(8)
+          spacing: Style.space(7)
+
+          // Provider pills
+          RowLayout {
+            width: parent.width
+            spacing: Style.space(4)
+
+            Repeater {
+              model: [
+                { id: "zerotier",  label: "ZeroTier",  avail: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.ztCli) },
+                { id: "tailscale", label: "Tailscale", avail: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.tsCli) },
+                { id: "netbird",   label: "NetBird",   avail: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.nbCli) },
+                { id: "wireguard", label: "WireGuard", avail: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.nmCli) }
+              ]
+              delegate: Rectangle {
+                id: vpChip
+                required property var modelData
+                readonly property bool sel: popup.connectProvider === modelData.id
+                radius: Style.space(4)
+                color: sel
+                  ? Qt.rgba(popup.accent.r, popup.accent.g, popup.accent.b, 0.26)
+                  : (vpHov.hovered ? Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.09) : Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.03))
+                border.width: Style.spacing.hairline
+                border.color: sel ? popup.accent : popup.cardBorder
+                implicitWidth: vpRow.implicitWidth + Style.space(12)
+                implicitHeight: Style.space(22)
+                HoverHandler { id: vpHov }
+                MouseArea {
+                  anchors.fill: parent
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: {
+                    popup.connectProvider = vpChip.modelData.id
+                    if (vpChip.modelData.id === "zerotier") Qt.callLater(function() { ztNetIdInput.forceActiveFocus() })
+                  }
+                }
+                Row {
+                  id: vpRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(4)
+                  Rectangle { width: 6; height: 6; radius: 3; color: vpChip.modelData.avail ? popup.okCol : popup.muted; anchors.verticalCenter: parent.verticalCenter }
+                  PlainText { text: vpChip.modelData.label; color: vpChip.sel ? popup.fg : popup.muted; font.family: Style.font.family; font.pixelSize: Math.max(9, Style.font.caption - 1); font.bold: vpChip.sel; anchors.verticalCenter: parent.verticalCenter }
+                }
+              }
+            }
+
+            Item { Layout.fillWidth: true }
+
+            Button {
+              iconText: "󰅖"
+              iconSize: Style.font.caption
+              tooltipText: Model.neutralizeMarkup(strings.t("action.cancel"), 32)
+              horizontalPadding: Style.space(4)
+              verticalPadding: Style.space(2)
+              foreground: popup.muted
+              onClicked: popup.showConnectVpn = false
+            }
+          }
+
+          // ---- ZEROTIER JOIN FORM ----
+          Column {
+            visible: popup.connectProvider === "zerotier"
+            width: parent.width
+            spacing: Style.space(5)
+
+            PlainText {
+              visible: !(popup.vpnControlInfo && popup.vpnControlInfo.ztCli)
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("vpn.ztMissing")
+              color: popup.muted
+              font.family: Style.font.family
+              font.pixelSize: Math.max(9, Style.font.caption - 1)
+            }
+
+            Rectangle {
+              visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.ztCli && popup.vpnControlInfo.ztNeedsAuthToken)
+              width: parent.width
+              implicitHeight: ztSetupTxt.implicitHeight + Style.space(10)
+              radius: Style.space(4)
+              color: Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.12)
+              border.width: Style.spacing.hairline
+              border.color: Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.45)
+              PlainText {
+                id: ztSetupTxt
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: Style.space(7)
+                wrapMode: Text.WordWrap
+                text: strings.t("vpn.ztAuthHint")
+                color: popup.warnCol
+                font.family: Style.font.family
+                font.pixelSize: Math.max(8, Style.font.caption - 1)
+              }
+            }
+
+            RowLayout {
+              visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.ztCli)
+              width: parent.width
+              spacing: Style.space(6)
+
+              Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: Style.space(26)
+                radius: Style.space(4)
+                color: popup.inputBg
+                border.width: Style.spacing.hairline
+                border.color: ztNetIdInput.activeFocus ? popup.accent : popup.cardBorder
+
+                TextInput {
+                  id: ztNetIdInput
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(7)
+                  anchors.rightMargin: Style.space(7)
+                  verticalAlignment: TextInput.AlignVCenter
+                  maximumLength: 16
+                  color: popup.fg
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  clip: true
+                  onAccepted: popup._submitJoinZt()
+                  PlainText {
+                    visible: ztNetIdInput.text.length === 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: strings.t("vpn.ztIdPlaceholder")
+                    color: popup.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  }
+                }
+              }
+
+              Button {
+                text: strings.t("action.paste")
+                fontSize: Math.max(9, Style.font.caption - 1)
+                bordered: true
+                horizontalPadding: Style.space(7)
+                verticalPadding: Style.space(2)
+                foreground: popup.fg
+                accent: popup.accent
+                enabled: !popup.vpnBusy
+                onClicked: popup.pasteClipboardRequested("zt-nwid")
+              }
+
+              Button {
+                text: popup.vpnBusy ? strings.t("vpn.working") : strings.t("vpn.joinZt")
+                fontSize: Math.max(9, Style.font.caption - 1)
+                bordered: true
+                horizontalPadding: Style.space(9)
+                verticalPadding: Style.space(2)
+                foreground: popup.accent
+                accent: popup.accent
+                enabled: !popup.vpnBusy
+                onClicked: popup._submitJoinZt()
+              }
+            }
+          }
+
+          // ---- TAILSCALE / HEADSCALE FORM ----
+          Column {
+            id: tsFormCol
+            visible: popup.connectProvider === "tailscale"
+            readonly property var tsMesh: popup._findMeshByKind("tailscale")
+            readonly property string tsAuthUrl: Model.sanitizeHttpsUrl((tsMesh && tsMesh.authUrl) || (popup.vpnAuthProvider === "tailscale" ? popup.vpnAuthUrl : "") || "")
+            width: parent.width
+            spacing: Style.space(5)
+
+            PlainText {
+              visible: !(popup.vpnControlInfo && popup.vpnControlInfo.tsCli)
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("vpn.tsMissing")
+              color: popup.muted
+              font.family: Style.font.family
+              font.pixelSize: Math.max(9, Style.font.caption - 1)
+            }
+
+            RowLayout {
+              visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.tsCli)
+              width: parent.width
+              spacing: Style.space(6)
+
+              Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: Style.space(26)
+                radius: Style.space(4)
+                color: popup.inputBg
+                border.width: Style.spacing.hairline
+                border.color: tsServerInput.activeFocus ? popup.accent : popup.cardBorder
+
+                TextInput {
+                  id: tsServerInput
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(7)
+                  anchors.rightMargin: Style.space(7)
+                  verticalAlignment: TextInput.AlignVCenter
+                  maximumLength: 180
+                  color: popup.fg
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  clip: true
+                  onAccepted: if (!popup.vpnBusy) popup.vpnActionRequested("vpn-ts-up", { loginServer: text.trim() })
+                  PlainText {
+                    visible: tsServerInput.text.length === 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: strings.t("vpn.tsServerPlaceholder")
+                    color: popup.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  }
+                }
+              }
+
+              Button {
+                text: popup.vpnBusy ? strings.t("vpn.working") : strings.t("vpn.connect")
+                fontSize: Math.max(9, Style.font.caption - 1)
+                bordered: true
+                horizontalPadding: Style.space(9)
+                verticalPadding: Style.space(2)
+                foreground: popup.accent
+                accent: popup.accent
+                enabled: !popup.vpnBusy
+                onClicked: popup.vpnActionRequested("vpn-ts-up", { loginServer: tsServerInput.text.trim() })
+              }
+
+              Button {
+                visible: Boolean(tsFormCol.tsAuthUrl)
+                text: strings.t("vpn.authorize") + " ↗"
+                fontSize: Math.max(9, Style.font.caption - 1)
+                bordered: true
+                horizontalPadding: Style.space(8)
+                verticalPadding: Style.space(2)
+                foreground: popup.warnCol
+                accent: popup.warnCol
+                onClicked: popup.openAuthUrlRequested(tsFormCol.tsAuthUrl)
+              }
+            }
+          }
+
+          // ---- NETBIRD FORM ----
+          Column {
+            id: nbFormCol
+            visible: popup.connectProvider === "netbird"
+            readonly property var nbMesh: popup._findMeshByKind("netbird")
+            readonly property string nbAuthUrl: Model.sanitizeHttpsUrl((nbMesh && nbMesh.authUrl) || (popup.vpnAuthProvider === "netbird" ? popup.vpnAuthUrl : "") || "")
+            width: parent.width
+            spacing: Style.space(5)
+
+            PlainText {
+              visible: !(popup.vpnControlInfo && popup.vpnControlInfo.nbCli)
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("vpn.nbMissing")
+              color: popup.muted
+              font.family: Style.font.family
+              font.pixelSize: Math.max(9, Style.font.caption - 1)
+            }
+
+            RowLayout {
+              visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.nbCli)
+              width: parent.width
+              spacing: Style.space(6)
+
+              Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: Style.space(26)
+                radius: Style.space(4)
+                color: popup.inputBg
+                border.width: Style.spacing.hairline
+                border.color: nbSetupKeyInput.activeFocus ? popup.accent : popup.cardBorder
+
+                TextInput {
+                  id: nbSetupKeyInput
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(7)
+                  anchors.rightMargin: Style.space(7)
+                  verticalAlignment: TextInput.AlignVCenter
+                  echoMode: TextInput.Password
+                  maximumLength: 128
+                  color: popup.fg
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  clip: true
+                  onAccepted: if (!popup.vpnBusy) popup.vpnActionRequested("vpn-nb-up", { setupKey: text.trim(), managementUrl: nbMgmtInput.text.trim() })
+                  Keys.onShortcutOverride: function(event) {
+                    if (event.matches(StandardKey.Paste)
+                        || (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier))
+                        || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+                      event.accepted = true
+                    }
+                  }
+                  Keys.onPressed: function(event) {
+                    if (event.matches(StandardKey.Paste)
+                        || (event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier))
+                        || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+                      event.accepted = true
+                      popup.pasteClipboardRequested("nb-key")
+                    }
+                  }
+                  MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.MiddleButton | Qt.RightButton
+                    onPressed: function(mouse) {
+                      mouse.accepted = true
+                      if (mouse.button === Qt.MiddleButton) popup.pasteClipboardRequested("nb-key")
+                    }
+                  }
+                  PlainText {
+                    visible: nbSetupKeyInput.text.length === 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: strings.t("vpn.nbKeyPlaceholder")
+                    color: popup.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  }
+                }
+              }
+
+              Button {
+                text: strings.t("action.paste")
+                fontSize: Math.max(9, Style.font.caption - 1)
+                bordered: true
+                horizontalPadding: Style.space(7)
+                verticalPadding: Style.space(2)
+                foreground: popup.fg
+                accent: popup.accent
+                enabled: !popup.vpnBusy
+                onClicked: popup.pasteClipboardRequested("nb-key")
+              }
+
+              Button {
+                text: popup.vpnBusy ? strings.t("vpn.working") : strings.t("vpn.connect")
+                fontSize: Math.max(9, Style.font.caption - 1)
+                bordered: true
+                horizontalPadding: Style.space(9)
+                verticalPadding: Style.space(2)
+                foreground: popup.accent
+                accent: popup.accent
+                enabled: !popup.vpnBusy
+                onClicked: popup.vpnActionRequested("vpn-nb-up", { setupKey: nbSetupKeyInput.text.trim(), managementUrl: nbMgmtInput.text.trim() })
+              }
+            }
+
+            RowLayout {
+              visible: Boolean(popup.vpnControlInfo && popup.vpnControlInfo.nbCli)
+              width: parent.width
+              spacing: Style.space(6)
+
+              Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: Style.space(24)
+                radius: Style.space(4)
+                color: popup.inputBg
+                border.width: Style.spacing.hairline
+                border.color: nbMgmtInput.activeFocus ? popup.accent : popup.cardBorder
+
+                TextInput {
+                  id: nbMgmtInput
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(7)
+                  anchors.rightMargin: Style.space(7)
+                  verticalAlignment: TextInput.AlignVCenter
+                  maximumLength: 180
+                  color: popup.fg
+                  font.family: Style.font.family
+                  font.pixelSize: Math.max(9, Style.font.caption - 1)
+                  clip: true
+                  PlainText {
+                    visible: nbMgmtInput.text.length === 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: strings.t("vpn.nbMgmtPlaceholder")
+                    color: popup.muted
+                    font.family: Style.font.family
+                    font.pixelSize: Math.max(8, Style.font.caption - 1)
+                  }
+                }
+              }
+
+              Button {
+                visible: Boolean(nbFormCol.nbAuthUrl)
+                text: strings.t("vpn.authorize") + " ↗"
+                fontSize: Math.max(9, Style.font.caption - 1)
+                bordered: true
+                horizontalPadding: Style.space(8)
+                verticalPadding: Style.space(2)
+                foreground: popup.warnCol
+                accent: popup.warnCol
+                onClicked: popup.openAuthUrlRequested(nbFormCol.nbAuthUrl)
+              }
+            }
+          }
+
+          // ---- WIREGUARD (NETWORKMANAGER) PROFILES ----
+          Column {
+            id: wgFormCol
+            visible: popup.connectProvider === "wireguard"
+            readonly property var profiles: Model.toArray(popup.vpnControlInfo ? popup.vpnControlInfo.wgProfiles : [])
+            width: parent.width
+            spacing: Style.space(4)
+
+            PlainText {
+              visible: wgFormCol.profiles.length === 0
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: strings.t("vpn.wgEmpty")
+              color: popup.muted
+              font.family: Style.font.family
+              font.pixelSize: Math.max(9, Style.font.caption - 1)
+            }
+
+            Repeater {
+              model: wgFormCol.profiles
+              delegate: Rectangle {
+                id: wgRow
+                required property var modelData
+                readonly property string discKey: Model.vpnActionConfirmKey("wireguard", modelData.uuid, "down")
+                readonly property bool armed: Boolean(discKey && popup.armedKey === discKey)
+                width: parent.width
+                height: Style.space(28)
+                radius: Style.space(4)
+                color: Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.04)
+                border.width: Style.spacing.hairline
+                border.color: popup.cardBorder
+
+                RowLayout {
+                  anchors.fill: parent
+                  anchors.leftMargin: Style.space(8)
+                  anchors.rightMargin: Style.space(6)
+                  spacing: Style.space(6)
+                  Rectangle { width: 7; height: 7; radius: 4; color: wgRow.modelData.active ? popup.okCol : popup.muted }
+                  PlainText { text: wgRow.modelData.name; color: popup.fg; font.family: Style.font.family; font.pixelSize: Style.font.caption; font.bold: wgRow.modelData.active; elide: Text.ElideRight; Layout.fillWidth: true }
+                  Button {
+                    visible: !wgRow.modelData.active
+                    text: strings.t("vpn.connect")
+                    fontSize: Math.max(9, Style.font.caption - 1)
+                    bordered: true
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(1)
+                    foreground: popup.accent
+                    accent: popup.accent
+                    enabled: !popup.vpnBusy
+                    onClicked: popup.vpnActionRequested("vpn-wg-up", { uuid: wgRow.modelData.uuid })
+                  }
+                  Button {
+                    visible: wgRow.modelData.active
+                    text: wgRow.armed ? strings.t("action.confirm") : strings.t("vpn.disconnect")
+                    fontSize: Math.max(9, Style.font.caption - 1)
+                    bordered: true
+                    horizontalPadding: Style.space(8)
+                    verticalPadding: Style.space(1)
+                    foreground: wgRow.armed ? popup.critCol : popup.muted
+                    accent: popup.critCol
+                    enabled: !popup.vpnBusy
+                    onClicked: popup._armAction(wgRow.discKey, function() {
+                      popup.vpnActionRequested("vpn-wg-down", { uuid: wgRow.modelData.uuid })
+                    })
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
       // Inline opt-in ZeroTier Central API token card (resolves ZeroTier member hostnames)
       Rectangle {
         visible: popup.showZtTokenBox
@@ -490,13 +1108,23 @@ Item {
                 id: mCard
                 required property var modelData
                 readonly property var peerList: Model.toArray(modelData.peers)
+                readonly property string authSt: String(modelData.authStatus || (modelData.online ? "authorized" : ""))
+                readonly property string authLblKey: Model.authStatusLabelKey(authSt)
+                readonly property color authCol: popup._authColor(authSt)
+                readonly property string safeAuthUrl: Model.sanitizeHttpsUrl(modelData.authUrl || "")
+                readonly property string tid: String(modelData.targetId || modelData.networkId || "")
+                readonly property string discAct: modelData.kind === "zerotier" ? "leave" : "down"
+                readonly property string discKey: Model.vpnActionConfirmKey(modelData.kind, tid, discAct)
+                readonly property bool discArmed: Boolean(discKey && popup.armedKey === discKey)
 
                 width: meshCol.width
                 implicitHeight: mInnerCol.implicitHeight + Style.space(16)
                 radius: Math.max(2, popup._cardRadius() - 2)
                 color: Qt.rgba(popup.fg.r, popup.fg.g, popup.fg.b, 0.03)
                 border.width: Style.spacing.hairline
-                border.color: mCard.modelData.online ? popup.cardBorder : Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.45)
+                border.color: (authSt === "unauthorized" || authSt === "needs_login")
+                  ? Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.55)
+                  : (mCard.modelData.online ? popup.cardBorder : Qt.rgba(popup.warnCol.r, popup.warnCol.g, popup.warnCol.b, 0.35))
 
                 Column {
                   id: mInnerCol
@@ -509,13 +1137,13 @@ Item {
                   // Mesh header row
                   RowLayout {
                     width: parent.width
-                    spacing: Style.space(7)
+                    spacing: Style.space(6)
 
                     Rectangle {
                       Layout.preferredWidth: 8
                       Layout.preferredHeight: 8
                       radius: 4
-                      color: mCard.modelData.online ? popup.okCol : popup.warnCol
+                      color: mCard.authSt ? mCard.authCol : (mCard.modelData.online ? popup.okCol : popup.warnCol)
                     }
 
                     Rectangle {
@@ -540,29 +1168,68 @@ Item {
                       font.family: Style.font.family
                       font.pixelSize: Style.font.bodySmall
                       font.bold: true
+                      elide: Text.ElideRight
+                      Layout.maximumWidth: Style.space(180)
+                    }
+
+                    // Live Authorization / Connection status pill
+                    Rectangle {
+                      visible: mCard.authLblKey.length > 0
+                      radius: Style.space(3)
+                      color: Qt.rgba(mCard.authCol.r, mCard.authCol.g, mCard.authCol.b, 0.16)
+                      border.width: Style.spacing.hairline
+                      border.color: Qt.rgba(mCard.authCol.r, mCard.authCol.g, mCard.authCol.b, 0.48)
+                      implicitWidth: authTxt.implicitWidth + Style.space(8)
+                      implicitHeight: Style.space(16)
+                      PlainText {
+                        id: authTxt
+                        anchors.centerIn: parent
+                        text: strings.t(mCard.authLblKey)
+                        color: mCard.authCol
+                        font.family: Style.font.family
+                        font.pixelSize: Math.max(8, Style.font.caption - 2)
+                        font.bold: true
+                      }
                     }
 
                     PlainText {
+                      visible: mCard.modelData.online
                       text: strings.t("meshes.peersCount").arg(mCard.peerList.length)
                       color: popup.muted
                       font.family: Style.font.family
                       font.pixelSize: Math.max(9, Style.font.caption - 1)
-                      Layout.fillWidth: true
                     }
 
-                    // Opt-in ZeroTier Central member-name API toggle
+                    Item { Layout.fillWidth: true }
+
+                    // Authorize in browser button (ZeroTier Central / Tailscale / NetBird SSO)
                     Button {
-                      visible: mCard.modelData.kind === "zerotier"
-                      text: popup.ztTokenConfigured ? strings.t("meshes.ztNamesOn") : strings.t("meshes.ztNames")
-                      fontSize: Math.max(9, Style.font.caption - 1)
+                      visible: mCard.safeAuthUrl.length > 0
+                      text: strings.t("vpn.authorize") + " ↗"
+                      fontSize: Math.max(8, Style.font.caption - 1)
                       bordered: true
                       horizontalPadding: Style.space(6)
                       verticalPadding: Style.space(1)
-                      foreground: popup.ztTokenConfigured ? popup.accent : popup.muted
+                      foreground: popup.warnCol
+                      accent: popup.warnCol
+                      onClicked: popup.openAuthUrlRequested(mCard.safeAuthUrl)
+                    }
+
+                    // 1-click Connect for disconnected Tailscale / NetBird / WireGuard profiles
+                    Button {
+                      visible: Boolean(mCard.modelData.canConnect)
+                      text: strings.t("vpn.connect")
+                      fontSize: Math.max(8, Style.font.caption - 1)
+                      bordered: true
+                      horizontalPadding: Style.space(7)
+                      verticalPadding: Style.space(1)
+                      foreground: popup.accent
                       accent: popup.accent
+                      enabled: !popup.vpnBusy
                       onClicked: {
-                        popup.showZtTokenBox = !popup.showZtTokenBox
-                        if (popup.showZtTokenBox) Qt.callLater(function() { ztTokenInput.forceActiveFocus() })
+                        if (mCard.modelData.kind === "tailscale") popup.vpnActionRequested("vpn-ts-up", {})
+                        else if (mCard.modelData.kind === "netbird") popup.vpnActionRequested("vpn-nb-up", {})
+                        else if (mCard.modelData.kind === "wireguard" && mCard.tid) popup.vpnActionRequested("vpn-wg-up", { uuid: mCard.tid })
                       }
                     }
 
@@ -592,13 +1259,43 @@ Item {
                         PlainText { text: "󰆏"; color: popup.muted; font.family: Style.font.family; font.pixelSize: Math.max(9, Style.font.caption - 1); anchors.verticalCenter: parent.verticalCenter }
                       }
                     }
+
+                    // 2-click Leave / Disconnect guard
+                    Button {
+                      visible: Boolean(mCard.modelData.canDisconnect && mCard.discKey)
+                      text: mCard.discArmed ? strings.t("action.confirm") : (mCard.modelData.kind === "zerotier" ? strings.t("vpn.leave") : strings.t("vpn.disconnect"))
+                      fontSize: Math.max(8, Style.font.caption - 1)
+                      bordered: true
+                      horizontalPadding: Style.space(6)
+                      verticalPadding: Style.space(1)
+                      foreground: mCard.discArmed ? popup.critCol : popup.muted
+                      accent: popup.critCol
+                      enabled: !popup.vpnBusy
+                      onClicked: popup._armAction(mCard.discKey, function() {
+                        if (mCard.modelData.kind === "zerotier") popup.vpnActionRequested("vpn-leave-zt", { networkId: mCard.tid })
+                        else if (mCard.modelData.kind === "tailscale") popup.vpnActionRequested("vpn-ts-down", {})
+                        else if (mCard.modelData.kind === "netbird") popup.vpnActionRequested("vpn-nb-down", {})
+                        else if (mCard.modelData.kind === "wireguard") popup.vpnActionRequested("vpn-wg-down", { uuid: mCard.tid })
+                      })
+                    }
                   }
 
                   PlainText {
                     visible: mCard.peerList.length === 0
                     width: parent.width
-                    text: strings.t("meshes.noPeers")
-                    color: popup.muted
+                    wrapMode: Text.WordWrap
+                    text: {
+                      if (mCard.authSt === "unauthorized") {
+                        return mCard.modelData.networkId
+                          ? strings.t("vpn.unauthDetailId").arg(mCard.modelData.networkId)
+                          : strings.t("vpn.unauthDetail")
+                      }
+                      if (mCard.authSt === "needs_login") return strings.t("vpn.needsLoginDetail")
+                      if (mCard.authSt === "pending") return strings.t("vpn.pendingDetail")
+                      if (mCard.authSt === "disconnected") return strings.t("vpn.disconnectedDetail")
+                      return strings.t("meshes.noPeers")
+                    }
+                    color: (mCard.authSt === "unauthorized" || mCard.authSt === "needs_login") ? popup.warnCol : popup.muted
                     font.family: Style.font.family
                     font.pixelSize: Math.max(9, Style.font.caption - 1)
                   }

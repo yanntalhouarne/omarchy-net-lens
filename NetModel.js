@@ -2,6 +2,9 @@
 
 var MAC_RE = /^([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})$/
 var IPV4_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+var ZT_NETID_RE = /^[0-9a-fA-F]{16}$/
+var NM_UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+var HTTPS_URL_RE = /^https:\/\/[A-Za-z0-9][A-Za-z0-9.-]{0,127}(?::\d{1,5})?(?:\/[A-Za-z0-9._~:\/?%#&=+-]{0,512})?$/
 
 function isList(v) {
   return Array.isArray(v) || Boolean(v && typeof v === "object" && typeof v.length === "number")
@@ -91,9 +94,63 @@ function formatBarBadge(summary) {
   return s.hasLink ? "LAN" : ""
 }
 
+function normalizeZtNetworkId(raw) {
+  var s = String(raw || "").trim().toLowerCase()
+  return ZT_NETID_RE.test(s) ? s : ""
+}
+
+function sanitizeHttpsUrl(raw) {
+  var s = String(raw || "").trim()
+  if (!s || s.length > 640 || s.indexOf("@") >= 0 || s.indexOf("..") >= 0 || /\s/.test(s)) return ""
+  return HTTPS_URL_RE.test(s) ? s : ""
+}
+
+function vpnActionConfirmKey(kind, targetId, action) {
+  var k = String(kind || "").trim().toLowerCase()
+  var t = String(targetId || "").trim().toLowerCase()
+  var a = String(action || "").trim().toLowerCase()
+  if (!k || !t || !a) return ""
+  return "vpn:" + k + ":" + t + ":" + a
+}
+
+function isArmedVpnKeyValid(armedKey, meshes) {
+  var k = String(armedKey || "")
+  if (k.indexOf("vpn:") !== 0) return true
+  var list = toArray(meshes)
+  for (var i = 0; i < list.length; i++) {
+    var m = list[i]
+    if (!m || !m.canDisconnect) continue
+    var tid = m.targetId || m.networkId || ""
+    var expected = vpnActionConfirmKey(m.kind, tid, m.kind === "zerotier" ? "leave" : "down")
+    if (expected && expected === k) return true
+  }
+  return false
+}
+
+function authStatusLabelKey(authStatus) {
+  var st = String(authStatus || "").toLowerCase()
+  if (st === "authorized") return "vpn.statusAuthorized"
+  if (st === "unauthorized") return "vpn.statusUnauthorized"
+  if (st === "needs_login") return "vpn.statusNeedsLogin"
+  if (st === "pending") return "vpn.statusPending"
+  if (st === "disconnected") return "vpn.statusDisconnected"
+  if (st === "error") return "vpn.statusError"
+  return ""
+}
+
+function authStatusTier(authStatus) {
+  var st = String(authStatus || "").toLowerCase()
+  if (st === "authorized") return "ok"
+  if (st === "unauthorized" || st === "needs_login") return "warn"
+  if (st === "pending") return "accent"
+  if (st === "error") return "crit"
+  return "muted"
+}
+
 function computeHealthState(summary) {
   var s = summary || {}
   if (!s.hasLink && (Number(s.meshesOnline) || 0) === 0) return "error"
+  if ((Number(s.unauthMeshes) || 0) > 0) return "warn"
   if ((Number(s.meshesTotal) || 0) > (Number(s.meshesOnline) || 0)) return "warn"
   return "ok"
 }
@@ -146,6 +203,9 @@ function buildDemoState() {
   var meshes = [
     {
       id: "mesh-zt0", kind: "zerotier", code: "ZT", name: "ZeroTier (homelab)", iface: "ztrfygvgqj",
+      networkId: "8056c2e21c000001", targetId: "8056c2e21c000001",
+      authStatus: "authorized", authLabel: "OK", authUrl: "",
+      canConnect: false, canDisconnect: true,
       online: true, localIp: "10.243.219.151",
       peers: [
         { name: "pve-condo", ip: "10.243.223.105", online: true, latencyMs: 14 },
@@ -154,7 +214,18 @@ function buildDemoState() {
       ]
     },
     {
+      id: "mesh-zt-unauth", kind: "zerotier", code: "ZT", name: "ZeroTier (office-lab)", iface: "ztk2x9ab10",
+      networkId: "a84ac5c10a123456", targetId: "a84ac5c10a123456",
+      authStatus: "unauthorized", authLabel: "ACCESS_DENIED", authUrl: "https://my.zerotier.com/network/a84ac5c10a123456",
+      canConnect: false, canDisconnect: true,
+      online: false, localIp: "",
+      peers: []
+    },
+    {
       id: "mesh-ts0", kind: "tailscale", code: "TS", name: "Tailscale", iface: "tailscale0",
+      networkId: "", targetId: "tailscale",
+      authStatus: "authorized", authLabel: "Running", authUrl: "",
+      canConnect: false, canDisconnect: true,
       online: true, localIp: "100.88.1.4",
       peers: [
         { name: "build-box", ip: "100.88.14.22", online: true, latencyMs: 19 },
@@ -184,6 +255,17 @@ function buildDemoState() {
   ]
 
   return {
+    vpnControl: {
+      ztCli: true,
+      ztControlReady: true,
+      ztNeedsAuthToken: false,
+      tsCli: true,
+      nbCli: true,
+      nmCli: true,
+      wgProfiles: [
+        { name: "home-wg", uuid: "11111111-2222-3333-4444-555555555555", state: "deactivated", device: "", active: false }
+      ]
+    },
     meshes: meshes,
     interfaces: interfaces,
     gateway: { ip: "10.0.0.1", iface: "wlP4p1s0" },
@@ -196,7 +278,8 @@ function buildDemoState() {
     probes: probes,
     summary: {
       meshesOnline: 2,
-      meshesTotal: 2,
+      meshesTotal: 3,
+      unauthMeshes: 1,
       meshCodes: ["ZT", "TS"],
       peersOnline: 5,
       hasLink: true,

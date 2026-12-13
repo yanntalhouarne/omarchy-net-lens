@@ -31,9 +31,26 @@ test("MAC, IPv4, latency, badge, and tooltip helpers work safely", () => {
 
   const demo = M.buildDemoState()
   assert.equal(M.formatBarBadge(demo.summary), "ZT+TS 5")
-  assert.equal(M.computeHealthState(demo.summary), "ok")
+  assert.equal(M.computeHealthState(demo.summary), "warn") // 1 unauthorized ZeroTier network in demo
+  assert.equal(M.computeHealthState({ hasLink: true, meshesOnline: 2, meshesTotal: 2, unauthMeshes: 0 }), "ok")
   assert.equal(M.computeHealthState({ hasLink: false, meshesOnline: 0 }), "error")
   assert.equal(M.computeHealthState({ hasLink: true, meshesOnline: 1, meshesTotal: 2 }), "warn")
+
+  // VPN ID, HTTPS auth URL, confirmation key, and auth badge helpers
+  assert.equal(M.normalizeZtNetworkId("8056C2E21C000001"), "8056c2e21c000001")
+  assert.equal(M.normalizeZtNetworkId("not-a-network-id"), "")
+  assert.equal(M.sanitizeHttpsUrl("https://my.zerotier.com/network/8056c2e21c000001"), "https://my.zerotier.com/network/8056c2e21c000001")
+  assert.equal(M.sanitizeHttpsUrl("http://my.zerotier.com/network/8056c2e21c000001"), "")
+  assert.equal(M.sanitizeHttpsUrl("https://user:pass@evil.example/"), "")
+  assert.equal(M.sanitizeHttpsUrl("https://example.com/../etc"), "")
+  const leaveKey = M.vpnActionConfirmKey("zerotier", "8056c2e21c000001", "leave")
+  assert.equal(leaveKey, "vpn:zerotier:8056c2e21c000001:leave")
+  assert.equal(M.isArmedVpnKeyValid(leaveKey, demo.meshes), true)
+  assert.equal(M.isArmedVpnKeyValid("vpn:zerotier:0000000000000000:leave", demo.meshes), false)
+  assert.equal(M.authStatusLabelKey("authorized"), "vpn.statusAuthorized")
+  assert.equal(M.authStatusLabelKey("unauthorized"), "vpn.statusUnauthorized")
+  assert.equal(M.authStatusTier("unauthorized"), "warn")
+  assert.equal(M.authStatusTier("authorized"), "ok")
 
   const tip = M.buildBarTooltip(demo.summary, { title: "<b>NetLens</b>" })
   assert.equal(tip.includes("<b>"), false)

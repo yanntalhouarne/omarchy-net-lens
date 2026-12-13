@@ -19,6 +19,7 @@ import os
 import re
 import selectors
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -43,6 +44,9 @@ MAC_RE = re.compile(r"^([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[
 DEV_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ZT_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{20,128}$")
 ZT_NETID_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+NB_SETUP_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+NM_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SAFE_HTTPS_URL_RE = re.compile(r"^https://[A-Za-z0-9][A-Za-z0-9.-]{0,127}(?::\d{1,5})?(?:/[A-Za-z0-9._~:/?%#&=+-]{0,512})?$")
 UUID_OR_HEX_RE = re.compile(r"^(?:[0-9a-fA-F]{12,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{13,})$")
 IFACE_SKIP_PREFIXES = ("lo", "docker", "veth", "br-", "virbr", "podman", "cni-", "flannel", "cali")
 
@@ -86,21 +90,58 @@ def build_wol_packet(mac: str) -> bytes:
     return b"\xff" * 6 + raw * 16
 
 
+def sanitize_https_url(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s or len(s) > 640 or "@" in s or ".." in s or any(ch.isspace() for ch in s):
+        return ""
+    if not SAFE_HTTPS_URL_RE.match(s):
+        return ""
+    return s
+
+
 def _terminate_and_reap(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        proc.kill()
-    except OSError:
-        pass
+    pgid = proc.pid
+    if pgid and pgid > 0:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=2.0)
     except (subprocess.TimeoutExpired, OSError):
         pass
 
 
-def _run_cmd(argv: list[str], timeout: float = 2.5, max_bytes: int = 524288) -> tuple[int, str]:
-    """Stream stdout with strict byte cap and wall-clock deadline; terminate & reap on overflow/timeout."""
+def _run_cmd(
+    argv: list[str],
+    timeout: float = 2.5,
+    max_bytes: int = 524288,
+    merge_stderr: bool = False,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, str]:
+    """Stream stdout (optionally merged stderr) with strict byte cap, process-group kill, and deadline."""
+    env = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
     try:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+            start_new_session=True,
+            env=env,
+        )
     except OSError:
         return 1, ""
     assert proc.stdout is not None
@@ -682,16 +723,118 @@ def parse_neighbors(
     return mesh_peers, lan_devices[:16]
 
 
+def extract_https_url(text: str) -> str:
+    """Extract the first validated HTTPS URL (e.g. Tailscale/NetBird SSO login URL) from CLI output."""
+    for m in re.finditer(r"https://[^\s\"'<>]+", str(text or "")):
+        cand = m.group(0).rstrip(".,);]")
+        safe = sanitize_https_url(cand)
+        if safe:
+            return safe
+    return ""
+
+
+def _map_zt_auth_status(raw_status: Any) -> str:
+    st = str(raw_status or "").strip().upper()
+    if st == "OK":
+        return "authorized"
+    if st == "ACCESS_DENIED":
+        return "unauthorized"
+    if st == "REQUESTING_CONFIGURATION":
+        return "pending"
+    return "error" if st else ""
+
+
+def parse_zerotier_networks(zt_json: str) -> list[dict[str, Any]]:
+    """Parse `zerotier-cli -j listnetworks` into normalized ZeroTier network & authorization records."""
+    try:
+        arr = json.loads(zt_json or "[]")
+    except ValueError:
+        return []
+    if not isinstance(arr, list):
+        return []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in arr[:16]:
+        if not isinstance(item, dict):
+            continue
+        nwid = str(item.get("id") or item.get("nwid") or "").strip().lower()
+        if not ZT_NETID_RE.match(nwid) or nwid in seen:
+            continue
+        seen.add(nwid)
+        raw_status = clean_text(item.get("status") or "", 32).upper()
+        auth_status = _map_zt_auth_status(raw_status)
+        name = clean_text(item.get("name") or "", 40)
+        iface = clean_text(item.get("portDeviceName") or "", 32)
+        ips = [normalize_ipv4(a) for a in (item.get("assignedAddresses") or []) if normalize_ipv4(a)]
+        out.append({
+            "networkId": nwid,
+            "name": name,
+            "status": raw_status,
+            "authStatus": auth_status,
+            "iface": iface,
+            "localIp": ips[0] if ips else "",
+            "netType": clean_text(item.get("type") or "", 16).upper(),
+            "authUrl": f"https://my.zerotier.com/network/{nwid}" if auth_status == "unauthorized" else "",
+        })
+    return out
+
+
+def parse_nm_wireguard_profiles(text: str) -> list[dict[str, Any]]:
+    """Parse `nmcli -t -f NAME,UUID,TYPE,STATE,DEVICE connection show` strictly for WireGuard profiles."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw_line in (text or "").splitlines():
+        if not raw_line.strip():
+            continue
+        parts = [p.replace("\\:", ":") for p in re.split(r"(?<!\\):", raw_line)]
+        if len(parts) < 5:
+            continue
+        name = clean_text(parts[0], 48)
+        uuid = parts[1].strip().lower()
+        ctype = parts[2].strip().lower()
+        state = parts[3].strip().lower()
+        device = clean_text(parts[4], 32)
+        if ctype != "wireguard" or not NM_UUID_RE.match(uuid) or uuid in seen:
+            continue
+        seen.add(uuid)
+        active = state == "activated"
+        out.append({
+            "name": name or uuid[:8],
+            "uuid": uuid,
+            "state": state,
+            "device": device if device != "--" else "",
+            "active": active,
+        })
+        if len(out) >= 16:
+            break
+    out.sort(key=lambda p: (0 if p["active"] else 1, p["name"].lower()))
+    return out
+
+
 def parse_tailscale_mesh(ts_json: str, self_ips: set[str]) -> dict[str, Any] | None:
     try:
         obj = json.loads(ts_json or "{}")
     except ValueError:
         return None
-    if not isinstance(obj, dict) or not obj.get("Self"):
+    if not isinstance(obj, dict) or not (obj.get("BackendState") or obj.get("Self")):
         return None
-    self_obj = obj.get("Self") or {}
-    state = str(obj.get("BackendState") or "")
+    self_obj = obj.get("Self") if isinstance(obj.get("Self"), dict) else {}
+    state = clean_text(obj.get("BackendState") or "", 32)
     local_ips = [normalize_ipv4(x) for x in (self_obj.get("TailscaleIPs") or []) if normalize_ipv4(x)]
+    auth_url = sanitize_https_url(obj.get("AuthURL") or "")
+    if state == "Running" and local_ips:
+        auth_status = "authorized"
+    elif state == "NeedsLogin":
+        auth_status = "needs_login"
+    elif state == "NeedsMachineAuth":
+        auth_status = "unauthorized"
+    elif state == "Starting":
+        auth_status = "pending"
+    elif state in ("Stopped", "NoState"):
+        auth_status = "disconnected"
+    else:
+        auth_status = "pending" if state else "disconnected"
+
     peers_out: list[dict[str, Any]] = []
     for peer in (obj.get("Peer") or {}).values():
         if not isinstance(peer, dict) or not peer.get("Online"):
@@ -716,6 +859,12 @@ def parse_tailscale_mesh(ts_json: str, self_ips: set[str]) -> dict[str, Any] | N
         "iface": "tailscale0",
         "online": state == "Running" and bool(local_ips),
         "localIp": local_ips[0] if local_ips else "",
+        "authStatus": auth_status,
+        "authLabel": state,
+        "authUrl": auth_url,
+        "targetId": "tailscale",
+        "canConnect": state in ("Stopped", "NoState", "NeedsLogin"),
+        "canDisconnect": state in ("Running", "NeedsMachineAuth", "Starting"),
         "peers": peers_out[:MAX_PEERS_PER_MESH],
     }
 
@@ -725,11 +874,22 @@ def parse_netbird_mesh(nb_json: str, self_ips: set[str]) -> dict[str, Any] | Non
         obj = json.loads(nb_json or "{}")
     except ValueError:
         return None
-    if not isinstance(obj, dict) or not obj.get("netbirdIp"):
+    if not isinstance(obj, dict):
         return None
+    mgmt = obj.get("management") if isinstance(obj.get("management"), dict) else {}
     local_ip = normalize_ipv4(obj.get("netbirdIp"))
-    if not local_ip:
+    mgmt_connected = bool(mgmt.get("connected"))
+    if not local_ip and not mgmt and "peers" not in obj:
         return None
+    auth_url = sanitize_https_url(obj.get("loginUrl") or mgmt.get("loginUrl") or "")
+    online = bool(local_ip) and (mgmt_connected or not mgmt)
+    if online:
+        auth_status = "authorized"
+    elif auth_url or (mgmt and not mgmt_connected and str(mgmt.get("error") or "").lower().find("login") >= 0):
+        auth_status = "needs_login"
+    else:
+        auth_status = "disconnected"
+
     details = (obj.get("peers") or {}).get("details") or []
     peers_out: list[dict[str, Any]] = []
     for p in details:
@@ -753,8 +913,14 @@ def parse_netbird_mesh(nb_json: str, self_ips: set[str]) -> dict[str, Any] | Non
         "code": "NB",
         "name": "NetBird",
         "iface": "wt0",
-        "online": True,
+        "online": online,
         "localIp": local_ip,
+        "authStatus": auth_status,
+        "authLabel": "Connected" if online else ("NeedsLogin" if auth_status == "needs_login" else "Disconnected"),
+        "authUrl": auth_url,
+        "targetId": "netbird",
+        "canConnect": not online,
+        "canDisconnect": online,
         "peers": peers_out[:MAX_PEERS_PER_MESH],
     }
 
@@ -993,6 +1159,28 @@ def cmd_snapshot(
     have_ts = False
     have_nb = False
 
+    # Local CLI VPN control discovery (100% unprivileged)
+    zt_bin = shutil.which("zerotier-cli")
+    zt_cli_nets: list[dict[str, Any]] = []
+    zt_control_ready = False
+    zt_needs_auth_token = False
+    if zt_bin:
+        zrc, zout = _run_cmd([zt_bin, "-j", "listnetworks"], 2.0, merge_stderr=True)
+        if zrc == 0:
+            zt_control_ready = True
+            zt_cli_nets = parse_zerotier_networks(zout)
+        elif "authtoken" in zout.lower() or "permission" in zout.lower() or "root" in zout.lower():
+            zt_needs_auth_token = True
+
+    nm_bin = shutil.which("nmcli")
+    wg_profiles: list[dict[str, Any]] = []
+    if nm_bin:
+        nrc, nout = _run_cmd([nm_bin, "-t", "-f", "NAME,UUID,TYPE,STATE,DEVICE", "connection", "show"], 1.5)
+        if nrc == 0:
+            wg_profiles = parse_nm_wireguard_profiles(nout)
+    wg_by_dev = {p["device"]: p for p in wg_profiles if p["active"] and p["device"]}
+    seen_wg_uuids: set[str] = set()
+
     # Optional Tailscale / NetBird CLI rich status
     ts_bin = shutil.which("tailscale")
     if ts_bin:
@@ -1012,15 +1200,21 @@ def cmd_snapshot(
                 meshes.append(m)
                 have_nb = True
 
+    zt_cli_by_iface = {n["iface"]: n for n in zt_cli_nets if n["iface"]}
+    seen_zt_nwids: set[str] = set()
+
     # Interface-derived ZeroTier / WireGuard / fallback meshes
     for iface in interfaces:
         k = iface["kind"]
         if k == "zerotier":
+            zmeta = zt_cli_by_iface.get(iface["name"])
+            if zmeta:
+                seen_zt_nwids.add(zmeta["networkId"])
             peers_by_ip: dict[str, dict[str, Any]] = {}
             for p in mesh_peers_by_dev.get(iface["name"], []):
                 peers_by_ip[p["ip"]] = dict(p)
             # Merge online ZeroTier Central members belonging to this ZeroTier subnet/network
-            local_netname = zt_ip_netnames.get(iface["ipv4"], "")
+            local_netname = (zmeta["name"] if zmeta and zmeta["name"] else "") or zt_ip_netnames.get(iface["ipv4"], "")
             for zm in zt_online_members:
                 zip_addr = zm["ip"]
                 if local_netname and zt_ip_netnames.get(zip_addr) and zt_ip_netnames.get(zip_addr) != local_netname:
@@ -1033,18 +1227,30 @@ def cmd_snapshot(
                     peers_by_ip[zip_addr] = dict(zm)
             peers = list(peers_by_ip.values())
             peers.sort(key=lambda x: (0 if x["name"] != x["ip"] else 1, x["name"].lower(), x["ip"]))
-            mesh_label = f"ZeroTier ({local_netname})" if local_netname else f"ZeroTier ({iface['name']})"
+            nwid = zmeta["networkId"] if zmeta else ""
+            mesh_label = f"ZeroTier ({local_netname})" if local_netname else (f"ZeroTier ({nwid})" if nwid else f"ZeroTier ({iface['name']})")
+            auth_status = zmeta["authStatus"] if zmeta else ("authorized" if (iface["up"] and bool(iface["ipv4"])) else "")
             meshes.append({
                 "id": f"mesh-{iface['name']}",
                 "kind": "zerotier",
                 "code": "ZT",
                 "name": mesh_label,
                 "iface": iface["name"],
-                "online": iface["up"] and bool(iface["ipv4"]),
-                "localIp": iface["ipv4"],
+                "networkId": nwid,
+                "targetId": nwid,
+                "authStatus": auth_status,
+                "authLabel": zmeta["status"] if zmeta else ("OK" if auth_status == "authorized" else ""),
+                "authUrl": zmeta["authUrl"] if zmeta else "",
+                "canConnect": False,
+                "canDisconnect": bool(zt_control_ready and nwid),
+                "online": (auth_status == "authorized" if zmeta else True) and iface["up"] and bool(iface["ipv4"]),
+                "localIp": iface["ipv4"] or (zmeta["localIp"] if zmeta else ""),
                 "peers": peers[:MAX_PEERS_PER_MESH],
             })
         elif k == "wireguard":
+            wgp = wg_by_dev.get(iface["name"])
+            if wgp:
+                seen_wg_uuids.add(wgp["uuid"])
             wg_peers: list[dict[str, Any]] = list(mesh_peers_by_dev.get(iface["name"], []))
             if ip_bin and not wg_peers:
                 rc, r_out = _run_cmd([ip_bin, "-j", "route", "show", "dev", iface["name"]], 1.5)
@@ -1058,12 +1264,19 @@ def cmd_snapshot(
                                     wg_peers.append({"name": hosts_map.get(pip, pip), "ip": pip, "online": True, "latencyMs": -1})
                     except ValueError:
                         pass
+            wg_name = f"WireGuard ({wgp['name']})" if wgp else f"WireGuard ({iface['name']})"
             meshes.append({
                 "id": f"mesh-{iface['name']}",
                 "kind": "wireguard",
                 "code": "WG",
-                "name": f"WireGuard ({iface['name']})",
+                "name": wg_name,
                 "iface": iface["name"],
+                "targetId": wgp["uuid"] if wgp else "",
+                "authStatus": "authorized" if (iface["up"] and bool(iface["ipv4"])) else "disconnected",
+                "authLabel": "Connected" if (iface["up"] and bool(iface["ipv4"])) else "Disconnected",
+                "authUrl": "",
+                "canConnect": False,
+                "canDisconnect": bool(wgp),
                 "online": iface["up"] and bool(iface["ipv4"]),
                 "localIp": iface["ipv4"],
                 "peers": wg_peers[:MAX_PEERS_PER_MESH],
@@ -1075,6 +1288,12 @@ def cmd_snapshot(
                 "code": "TS",
                 "name": "Tailscale",
                 "iface": iface["name"],
+                "targetId": "tailscale",
+                "authStatus": "authorized" if (iface["up"] and bool(iface["ipv4"])) else "disconnected",
+                "authLabel": "",
+                "authUrl": "",
+                "canConnect": False,
+                "canDisconnect": bool(ts_bin),
                 "online": iface["up"] and bool(iface["ipv4"]),
                 "localIp": iface["ipv4"],
                 "peers": mesh_peers_by_dev.get(iface["name"], [])[:MAX_PEERS_PER_MESH],
@@ -1086,10 +1305,63 @@ def cmd_snapshot(
                 "code": "NB",
                 "name": "NetBird",
                 "iface": iface["name"],
+                "targetId": "netbird",
+                "authStatus": "authorized" if (iface["up"] and bool(iface["ipv4"])) else "disconnected",
+                "authLabel": "",
+                "authUrl": "",
+                "canConnect": False,
+                "canDisconnect": bool(nb_bin),
                 "online": iface["up"] and bool(iface["ipv4"]),
                 "localIp": iface["ipv4"],
                 "peers": mesh_peers_by_dev.get(iface["name"], [])[:MAX_PEERS_PER_MESH],
             })
+
+    # Include ZeroTier networks joined via CLI that don't yet have an up interface (e.g., ACCESS_DENIED / pending)
+    for zmeta in zt_cli_nets:
+        nwid = zmeta["networkId"]
+        if nwid in seen_zt_nwids:
+            continue
+        seen_zt_nwids.add(nwid)
+        lbl = f"ZeroTier ({zmeta['name']})" if zmeta["name"] else f"ZeroTier ({nwid})"
+        meshes.append({
+            "id": f"mesh-zt-{nwid}",
+            "kind": "zerotier",
+            "code": "ZT",
+            "name": lbl,
+            "iface": zmeta["iface"],
+            "networkId": nwid,
+            "targetId": nwid,
+            "authStatus": zmeta["authStatus"],
+            "authLabel": zmeta["status"],
+            "authUrl": zmeta["authUrl"],
+            "canConnect": False,
+            "canDisconnect": True,
+            "online": zmeta["authStatus"] == "authorized" and bool(zmeta["localIp"]),
+            "localIp": zmeta["localIp"],
+            "peers": [],
+        })
+
+    # Include saved inactive NetworkManager WireGuard profiles so users can connect them in 1 click
+    for wgp in wg_profiles:
+        if wgp["uuid"] in seen_wg_uuids or wgp["active"]:
+            continue
+        seen_wg_uuids.add(wgp["uuid"])
+        meshes.append({
+            "id": f"mesh-wg-{wgp['uuid'][:8]}",
+            "kind": "wireguard",
+            "code": "WG",
+            "name": f"WireGuard ({wgp['name']})",
+            "iface": wgp["device"],
+            "targetId": wgp["uuid"],
+            "authStatus": "disconnected",
+            "authLabel": "Disconnected",
+            "authUrl": "",
+            "canConnect": True,
+            "canDisconnect": False,
+            "online": False,
+            "localIp": "",
+            "peers": [],
+        })
 
     probes: list[dict[str, Any]] = []
 
@@ -1132,6 +1404,7 @@ def cmd_snapshot(
                 d["online"] = rtt_by_ip[d["ip"]] >= 0
 
     online_meshes = [m for m in meshes if m["online"]]
+    unauth_meshes = sum(1 for m in meshes if m.get("authStatus") in ("unauthorized", "needs_login", "error"))
     total_peers = sum(len(m["peers"]) for m in online_meshes)
     primary_iface = next((i for i in interfaces if i["isDefault"] and i["up"]), None) or next((i for i in interfaces if i["up"]), None)
 
@@ -1139,6 +1412,15 @@ def cmd_snapshot(
         "ok": True,
         "ztTokenConfigured": bool(zt_token),
         "ztError": zt_error,
+        "vpnControl": {
+            "ztCli": bool(zt_bin),
+            "ztControlReady": zt_control_ready,
+            "ztNeedsAuthToken": zt_needs_auth_token,
+            "tsCli": bool(ts_bin),
+            "nbCli": bool(nb_bin),
+            "nmCli": bool(nm_bin),
+            "wgProfiles": wg_profiles,
+        },
         "meshes": meshes,
         "interfaces": interfaces,
         "gateway": gateway,
@@ -1149,6 +1431,7 @@ def cmd_snapshot(
         "summary": {
             "meshesOnline": len(online_meshes),
             "meshesTotal": len(meshes),
+            "unauthMeshes": unauth_meshes,
             "meshCodes": [m["code"] for m in online_meshes],
             "peersOnline": total_peers,
             "hasLink": bool(primary_iface),
@@ -1266,12 +1549,17 @@ def cmd_clear_zt_token(token_path: str = ZT_TOKEN_PATH) -> dict[str, Any]:
     return {"ok": True, "ztTokenConfigured": False}
 
 
-def cmd_read_zt_clipboard(
+def cmd_read_clipboard(
+    kind: str = "zt-token",
     argv_override: list[str] | None = None,
     timeout: float = 1.5,
     max_bytes: int = 256,
 ) -> dict[str, Any]:
-    """Read a ZeroTier API token from clipboard with strict byte cap, deadline, and format validation."""
+    """Read a strictly validated VPN token, network ID, or setup key from clipboard with byte cap & deadline."""
+    k = str(kind or "zt-token").strip().lower()
+    if k not in ("zt-token", "zt-nwid", "nb-key"):
+        return {"ok": False, "error": "Unsupported clipboard target."}
+    cap = min(max_bytes, 64 if k == "zt-nwid" else 256)
     if argv_override is not None:
         argv = argv_override
     else:
@@ -1280,17 +1568,295 @@ def cmd_read_zt_clipboard(
             return {"ok": False, "error": "wl-paste is not installed."}
         argv = [wl_paste, "--no-newline", "--type", "text/plain"]
 
-    rc, out = _run_cmd(argv, timeout=timeout, max_bytes=max_bytes)
+    rc, out = _run_cmd(argv, timeout=timeout, max_bytes=cap)
     if rc == 124:
         return {"ok": False, "error": "Clipboard read timed out."}
     if rc == 122:
-        return {"ok": False, "error": "Clipboard content exceeds ZeroTier token size limit."}
+        return {"ok": False, "error": "Clipboard content exceeds token size limit."}
     if rc != 0:
         return {"ok": False, "error": "Clipboard is empty or unreadable."}
-    tok = out.strip()
-    if not ZT_TOKEN_RE.match(tok):
-        return {"ok": False, "error": "Clipboard does not contain a valid ZeroTier API token."}
-    return {"ok": True, "token": tok}
+    val = out.strip()
+    if k == "zt-token":
+        if not ZT_TOKEN_RE.match(val):
+            return {"ok": False, "error": "Clipboard does not contain a valid ZeroTier API token."}
+        return {"ok": True, "kind": k, "token": val, "value": val}
+    if k == "zt-nwid":
+        if not ZT_NETID_RE.match(val):
+            return {"ok": False, "error": "Clipboard does not contain a valid 16-character ZeroTier Network ID."}
+        return {"ok": True, "kind": k, "value": val.lower()}
+    if not NB_SETUP_KEY_RE.match(val):
+        return {"ok": False, "error": "Clipboard does not contain a valid NetBird setup key."}
+    return {"ok": True, "kind": k, "value": val}
+
+
+def cmd_read_zt_clipboard(
+    argv_override: list[str] | None = None,
+    timeout: float = 1.5,
+    max_bytes: int = 256,
+) -> dict[str, Any]:
+    """Backward-compatible bounded ZeroTier API token clipboard reader."""
+    return cmd_read_clipboard("zt-token", argv_override=argv_override, timeout=timeout, max_bytes=max_bytes)
+
+
+def _lookup_zt_network(zt_bin: str, nwid: str, runner: Any = _run_cmd) -> dict[str, Any] | None:
+    rc, out = runner([zt_bin, "-j", "listnetworks"], 2.0, 524288, True, None)
+    if rc != 0:
+        return None
+    for net in parse_zerotier_networks(out):
+        if net["networkId"] == nwid:
+            return net
+    return None
+
+
+def cmd_vpn_join_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw_stdin or "{}")
+    except ValueError:
+        return {"ok": False, "error": "Invalid JSON payload."}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Invalid payload."}
+    nwid = str(payload.get("networkId") or "").strip().lower()
+    if not ZT_NETID_RE.match(nwid):
+        return {"ok": False, "error": "Enter a valid 16-character hex ZeroTier Network ID."}
+    zt_bin = bin_path if bin_path is not None else shutil.which("zerotier-cli")
+    if not zt_bin:
+        return {"ok": False, "error": "zerotier-cli is not installed."}
+    rc, out = runner([zt_bin, "join", nwid], 6.0, 65536, True, None)
+    low = out.lower()
+    if rc != 0:
+        if "authtoken" in low or "permission" in low or "root" in low:
+            return {
+                "ok": False,
+                "needsSetup": "zerotier",
+                "error": "ZeroTier CLI requires ~/.zeroTierOneAuthToken (0600) for unprivileged join/leave.",
+            }
+        return {"ok": False, "error": clean_text(out or "Failed to join ZeroTier network.", 140)}
+
+    # Poll briefly so REQUESTING_CONFIGURATION settles to OK or ACCESS_DENIED when possible
+    net = _lookup_zt_network(zt_bin, nwid, runner=runner)
+    deadline = time.monotonic() + 1.8
+    while net and net["authStatus"] == "pending" and time.monotonic() < deadline and runner is _run_cmd:
+        time.sleep(0.35)
+        net = _lookup_zt_network(zt_bin, nwid, runner=runner)
+
+    status = net["status"] if net else "REQUESTING_CONFIGURATION"
+    auth_status = net["authStatus"] if net else "pending"
+    return {
+        "ok": True,
+        "provider": "zerotier",
+        "networkId": nwid,
+        "name": net["name"] if net and net["name"] else nwid,
+        "status": status,
+        "authStatus": auth_status,
+        "authUrl": f"https://my.zerotier.com/network/{nwid}" if auth_status == "unauthorized" else "",
+    }
+
+
+def cmd_vpn_leave_zt(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw_stdin or "{}")
+    except ValueError:
+        return {"ok": False, "error": "Invalid JSON payload."}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Invalid payload."}
+    nwid = str(payload.get("networkId") or "").strip().lower()
+    if not ZT_NETID_RE.match(nwid):
+        return {"ok": False, "error": "Invalid 16-character ZeroTier Network ID."}
+    zt_bin = bin_path if bin_path is not None else shutil.which("zerotier-cli")
+    if not zt_bin:
+        return {"ok": False, "error": "zerotier-cli is not installed."}
+    rc, out = runner([zt_bin, "leave", nwid], 6.0, 65536, True, None)
+    low = out.lower()
+    if rc != 0:
+        if "authtoken" in low or "permission" in low or "root" in low:
+            return {
+                "ok": False,
+                "needsSetup": "zerotier",
+                "error": "ZeroTier CLI requires ~/.zeroTierOneAuthToken (0600) for unprivileged join/leave.",
+            }
+        return {"ok": False, "error": clean_text(out or "Failed to leave ZeroTier network.", 140)}
+    return {"ok": True, "provider": "zerotier", "networkId": nwid}
+
+
+def cmd_vpn_ts_up(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw_stdin or "{}")
+    except ValueError:
+        return {"ok": False, "error": "Invalid JSON payload."}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Invalid payload."}
+    raw_server = str(payload.get("loginServer") or "").strip()
+    login_server = ""
+    if raw_server:
+        login_server = sanitize_https_url(raw_server)
+        if not login_server:
+            return {"ok": False, "error": "Headscale login server must be a valid https:// URL."}
+    ts_bin = bin_path if bin_path is not None else shutil.which("tailscale")
+    if not ts_bin:
+        return {"ok": False, "error": "tailscale CLI is not installed."}
+    argv = [ts_bin, "up", "--timeout=4s"]
+    if login_server:
+        argv.append("--login-server=" + login_server)
+    rc, out = runner(argv, 6.0, 65536, True, None)
+    low = out.lower()
+    if rc != 0 and ("access denied" in low or "operator" in low or "permission" in low):
+        return {
+            "ok": False,
+            "needsSetup": "tailscale",
+            "error": "Tailscale needs operator permission for your user (configure tailscale --operator).",
+        }
+    auth_url = extract_https_url(out)
+    s_rc, s_out = runner([ts_bin, "status", "--json"], 2.5, 524288, False, None)
+    parsed = parse_tailscale_mesh(s_out, set()) if s_rc == 0 else None
+    if parsed:
+        auth_status = parsed["authStatus"]
+        auth_url = parsed["authUrl"] or auth_url
+        if rc != 0 and auth_status not in ("authorized", "needs_login", "unauthorized", "pending"):
+            return {"ok": False, "error": clean_text(out or "Failed to connect Tailscale.", 140)}
+        return {
+            "ok": True,
+            "provider": "tailscale",
+            "authStatus": auth_status,
+            "status": parsed["authLabel"],
+            "authUrl": auth_url,
+        }
+    if rc != 0 and not auth_url:
+        return {"ok": False, "error": clean_text(out or "Failed to connect Tailscale.", 140)}
+    return {
+        "ok": True,
+        "provider": "tailscale",
+        "authStatus": "needs_login" if auth_url else "pending",
+        "status": "NeedsLogin" if auth_url else "Starting",
+        "authUrl": auth_url,
+    }
+
+
+def cmd_vpn_ts_down(bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    ts_bin = bin_path if bin_path is not None else shutil.which("tailscale")
+    if not ts_bin:
+        return {"ok": False, "error": "tailscale CLI is not installed."}
+    rc, out = runner([ts_bin, "down"], 5.0, 65536, True, None)
+    low = out.lower()
+    if rc != 0:
+        if "access denied" in low or "operator" in low or "permission" in low:
+            return {
+                "ok": False,
+                "needsSetup": "tailscale",
+                "error": "Tailscale needs operator permission for your user (configure tailscale --operator).",
+            }
+        return {"ok": False, "error": clean_text(out or "Failed to disconnect Tailscale.", 140)}
+    return {"ok": True, "provider": "tailscale"}
+
+
+def cmd_vpn_nb_up(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw_stdin or "{}")
+    except ValueError:
+        return {"ok": False, "error": "Invalid JSON payload."}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Invalid payload."}
+    raw_key = str(payload.get("setupKey") or "").strip()
+    if raw_key and not NB_SETUP_KEY_RE.match(raw_key):
+        return {"ok": False, "error": "Invalid NetBird setup key format."}
+    raw_mgmt = str(payload.get("managementUrl") or "").strip()
+    mgmt_url = ""
+    if raw_mgmt:
+        mgmt_url = sanitize_https_url(raw_mgmt)
+        if not mgmt_url:
+            return {"ok": False, "error": "NetBird management URL must be a valid https:// URL."}
+    nb_bin = bin_path if bin_path is not None else shutil.which("netbird")
+    if not nb_bin:
+        return {"ok": False, "error": "netbird CLI is not installed."}
+    argv = [nb_bin, "up", "--no-browser"]
+    if mgmt_url:
+        argv.append("--management-url=" + mgmt_url)
+    # Pass setup key strictly via child environment (NB_SETUP_KEY), never via process argv.
+    extra_env = {"NB_SETUP_KEY": raw_key} if raw_key else None
+    rc, out = runner(argv, 6.0, 65536, True, extra_env)
+    low = out.lower()
+    if rc != 0 and ("permission" in low or "access denied" in low or "dial unix" in low):
+        return {
+            "ok": False,
+            "needsSetup": "netbird",
+            "error": clean_text(out or "NetBird daemon is unavailable or refused unprivileged access.", 140),
+        }
+    auth_url = extract_https_url(out)
+    s_rc, s_out = runner([nb_bin, "status", "--json"], 2.5, 524288, False, None)
+    parsed = parse_netbird_mesh(s_out, set()) if s_rc == 0 else None
+    if parsed:
+        auth_status = parsed["authStatus"]
+        auth_url = parsed["authUrl"] or auth_url
+        if rc != 0 and auth_status not in ("authorized", "needs_login"):
+            return {"ok": False, "error": clean_text(out or "Failed to connect NetBird.", 140)}
+        return {
+            "ok": True,
+            "provider": "netbird",
+            "authStatus": auth_status,
+            "status": parsed["authLabel"],
+            "authUrl": auth_url,
+        }
+    if rc != 0 and not auth_url:
+        return {"ok": False, "error": clean_text(out or "Failed to connect NetBird.", 140)}
+    return {
+        "ok": True,
+        "provider": "netbird",
+        "authStatus": "needs_login" if auth_url else "pending",
+        "status": "NeedsLogin" if auth_url else "Connecting",
+        "authUrl": auth_url,
+    }
+
+
+def cmd_vpn_nb_down(bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    nb_bin = bin_path if bin_path is not None else shutil.which("netbird")
+    if not nb_bin:
+        return {"ok": False, "error": "netbird CLI is not installed."}
+    rc, out = runner([nb_bin, "down"], 5.0, 65536, True, None)
+    if rc != 0:
+        return {"ok": False, "error": clean_text(out or "Failed to disconnect NetBird.", 140)}
+    return {"ok": True, "provider": "netbird"}
+
+
+def _cmd_vpn_wg(action: str, raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    if action not in ("up", "down"):
+        return {"ok": False, "error": "Invalid WireGuard action."}
+    try:
+        payload = json.loads(raw_stdin or "{}")
+    except ValueError:
+        return {"ok": False, "error": "Invalid JSON payload."}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "Invalid payload."}
+    uuid = str(payload.get("uuid") or "").strip().lower()
+    if not NM_UUID_RE.match(uuid):
+        return {"ok": False, "error": "Invalid NetworkManager WireGuard profile UUID."}
+    nm_bin = bin_path if bin_path is not None else shutil.which("nmcli")
+    if not nm_bin:
+        return {"ok": False, "error": "nmcli (NetworkManager) is not installed."}
+    # Verify target UUID belongs strictly to a WireGuard profile before toggling (never touch Wi-Fi/Ethernet!).
+    l_rc, l_out = runner([nm_bin, "-t", "-f", "NAME,UUID,TYPE,STATE,DEVICE", "connection", "show"], 2.0, 131072, False, None)
+    if l_rc != 0:
+        return {"ok": False, "error": "Could not inspect NetworkManager connections."}
+    profiles = parse_nm_wireguard_profiles(l_out)
+    match = next((p for p in profiles if p["uuid"] == uuid), None)
+    if match is None:
+        return {"ok": False, "error": "Selected profile is not a NetworkManager WireGuard connection."}
+    rc, out = runner([nm_bin, "connection", action, "uuid", uuid], 6.0, 65536, True, None)
+    if rc != 0:
+        return {"ok": False, "error": clean_text(out or f"Could not bring WireGuard profile {action}.", 140)}
+    return {
+        "ok": True,
+        "provider": "wireguard",
+        "uuid": uuid,
+        "name": match["name"],
+        "authStatus": "authorized" if action == "up" else "disconnected",
+    }
+
+
+def cmd_vpn_wg_up(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    return _cmd_vpn_wg("up", raw_stdin, bin_path=bin_path, runner=runner)
+
+
+def cmd_vpn_wg_down(raw_stdin: str, bin_path: str | None = None, runner: Any = _run_cmd) -> dict[str, Any]:
+    return _cmd_vpn_wg("down", raw_stdin, bin_path=bin_path, runner=runner)
 
 
 def main(argv: list[str]) -> int:
@@ -1313,6 +1879,17 @@ def main(argv: list[str]) -> int:
     sub.add_parser("save-zt-token")
     sub.add_parser("clear-zt-token")
     sub.add_parser("read-zt-clipboard")
+    p_clip = sub.add_parser("read-clipboard")
+    p_clip.add_argument("--kind", default="zt-token")
+
+    sub.add_parser("vpn-join-zt")
+    sub.add_parser("vpn-leave-zt")
+    sub.add_parser("vpn-ts-up")
+    sub.add_parser("vpn-ts-down")
+    sub.add_parser("vpn-nb-up")
+    sub.add_parser("vpn-nb-down")
+    sub.add_parser("vpn-wg-up")
+    sub.add_parser("vpn-wg-down")
 
     try:
         ns = parser.parse_args(argv)
@@ -1334,6 +1911,24 @@ def main(argv: list[str]) -> int:
         res = cmd_clear_zt_token()
     elif ns.cmd == "read-zt-clipboard":
         res = cmd_read_zt_clipboard()
+    elif ns.cmd == "read-clipboard":
+        res = cmd_read_clipboard(ns.kind)
+    elif ns.cmd == "vpn-join-zt":
+        res = cmd_vpn_join_zt(sys.stdin.read(1024))
+    elif ns.cmd == "vpn-leave-zt":
+        res = cmd_vpn_leave_zt(sys.stdin.read(1024))
+    elif ns.cmd == "vpn-ts-up":
+        res = cmd_vpn_ts_up(sys.stdin.read(1024))
+    elif ns.cmd == "vpn-ts-down":
+        res = cmd_vpn_ts_down()
+    elif ns.cmd == "vpn-nb-up":
+        res = cmd_vpn_nb_up(sys.stdin.read(1024))
+    elif ns.cmd == "vpn-nb-down":
+        res = cmd_vpn_nb_down()
+    elif ns.cmd == "vpn-wg-up":
+        res = cmd_vpn_wg_up(sys.stdin.read(1024))
+    elif ns.cmd == "vpn-wg-down":
+        res = cmd_vpn_wg_down(sys.stdin.read(1024))
     else:
         res = {"ok": False, "error": "Unknown command."}
 

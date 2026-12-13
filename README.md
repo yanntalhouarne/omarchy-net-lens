@@ -7,7 +7,11 @@ A native, unprivileged network cockpit for `omarchy-shell` that unifies **ZeroTi
 ## Features
 
 - **Unified Bar Badge** — custom monochrome constellation emblem with active mesh pill (`ZT 5`, `ZT+TS 5`, or `LAN`) and automatic amber/red link indicators.
-- **Multi-Mesh VPN View & Hostnames** — auto-discovers ZeroTier (`zt*`), Tailscale/Headscale, NetBird, and WireGuard interfaces alongside local mesh IPs (1-click copy via `wl-copy` stdin) and online peers with live hostnames (resolved from `/etc/hosts`, `~/.ssh/config`, saved Wake-on-LAN labels, local mDNS via `avahi-browse`, reverse DNS, plus an optional ZeroTier Central API token) and ms latency pills.
+- **Multi-Mesh VPN Control & Authorization Status (`v1.1.0`)** — auto-discovers **ZeroTier**, **Tailscale / Headscale**, **NetBird**, and **WireGuard** meshes alongside live authorization badges (**Authorized**, **Not Authorized**, **Login Required**, **Connecting…**, **Disconnected**), local mesh IPs (1-click copy via `wl-copy` stdin), online peers with hostnames, and ms latency pills. Click **+ Connect VPN** right inside the Meshes tab to:
+  - **ZeroTier:** Join any 16-character Network ID (`zerotier-cli join`), immediately see whether your node is **Authorized (`OK`)** or **Not Authorized (`ACCESS_DENIED`)** with a 1-click **Authorize ↗** link to ZeroTier Central, or leave with 2-click confirmation. *(Unprivileged CLI control uses ZeroTier's native `~/.zeroTierOneAuthToken` `0600` file.)*
+  - **Tailscale / Headscale:** Connect (`tailscale up`, optional `https://` Headscale login server), open browser authorization links (`NeedsLogin`), monitor machine approval (`NeedsMachineAuth`), or disconnect with 2-click confirmation. *(Uses Tailscale's unprivileged operator mode.)*
+  - **NetBird:** Connect (`netbird up`, optional masked Setup Key passed strictly via child environment `NB_SETUP_KEY` — never process `argv` — and optional `https://` management URL), open SSO login URLs, or disconnect with 2-click confirmation.
+  - **WireGuard:** Toggle saved **NetworkManager** WireGuard profiles via unprivileged `nmcli` (verified strictly as `type=wireguard` before toggling — never touches Wi-Fi/Ethernet profiles).
 - **1-Click Wake-on-LAN** — discovers LAN neighbors with MAC addresses from kernel neighbor tables so you can save homelab machines in one click and transmit pure-UDP magic packets without external tools.
 - **Interfaces & DNS Telemetry** — displays active Wi-Fi, Ethernet, and VPN interfaces with IPv4/IPv6 copy, MAC address, live RX/TX byte counters, default gateway, and DNS resolvers.
 - **Live Latency Diagnostics** — measures round-trip latency to your default gateway, configured non-loopback DNS resolvers, and active mesh peers using bounded non-privileged probes with color-coded bars. Public DNS fallback probes (Cloudflare `1.1.1.1` / Google `8.8.8.8`) are **off by default** and require explicit opt-in from the Latency tab or plugin settings.
@@ -18,7 +22,7 @@ A native, unprivileged network cockpit for `omarchy-shell` that unifies **ZeroTi
 - **Omarchy** (`omarchy-shell`)
 - **Python 3** (standard library only — zero external packages)
 - Standard Linux networking (`ip` from `iproute2`, `/sys/class/net`, `/etc/resolv.conf`)
-- Optional: `wl-copy` (clipboard copy), `tailscale` / `netbird` CLIs if installed
+- Optional: `wl-copy` / `wl-paste` (clipboard), `zerotier-cli` (ZeroTier join/leave via `~/.zeroTierOneAuthToken`), `tailscale` (Tailscale operator mode), `netbird`, `nmcli` (NetworkManager WireGuard profiles)
 
 ## Installation
 
@@ -44,7 +48,7 @@ rm -rf ~/.config/omarchy/net-lens
 
 ## Security & Privacy
 
-- **Unprivileged & opt-in external queries** — requires zero elevated privileges and never mutates network configuration. Both public DNS fallback latency probes (`1.1.1.1` / `8.8.8.8`) and ZeroTier Central member-name lookups (`api.zerotier.com`) are strictly **off by default** and require explicit user opt-in. Opening the panel can perform bounded reverse-DNS (`PTR`) lookups for unknown LAN and mesh peer addresses through your system's configured DNS resolver, independently of the public fallback latency probe setting.
+- **Unprivileged & opt-in external queries** — requires zero elevated privileges and never invokes privilege escalation tools. All VPN actions run strictly unprivileged through native user-mode CLI paths (`zerotier-cli` with `~/.zeroTierOneAuthToken`, `tailscale` operator mode, `netbird`, and `nmcli` strictly verified against `type=wireguard` UUIDs), with 2-click confirmation on every Leave / Disconnect action. Both public DNS fallback latency probes (`1.1.1.1` / `8.8.8.8`) and ZeroTier Central member-name lookups (`api.zerotier.com`) are strictly **off by default** and require explicit user opt-in. Opening the panel can perform bounded reverse-DNS (`PTR`) lookups for unknown LAN and mesh peer addresses through your system's configured DNS resolver, independently of the public fallback latency probe setting.
 - **Hardened local storage** — `~/.config/omarchy/net-lens/wol.json` and the optional `zerotier.token` are read with `O_NOFOLLOW | O_NONBLOCK` + uid/mode `0600` verification (auto-tightening permissive legacy files) and written atomically via `tempfile.mkstemp`. ZeroTier API requests refuse redirects and enforce strict TLS + wall-clock deadlines; token removal verifies deletion before reporting success and suppresses further API use on failure.
 - **Bounded probes & safe UI** — every subprocess and socket probe enforces strict deadlines plus a `BarWidget.qml` watchdog timer; all dynamic strings render through `Text.PlainText` with neutralized tooltips and stdin-only clipboard copies.
 

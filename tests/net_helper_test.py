@@ -213,6 +213,114 @@ class NetHelperTest(unittest.TestCase):
         self.assertTrue(good["ok"], good)
         self.assertEqual(good["token"], tok)
 
+        # 5. Generalized bounded clipboard reader for ZeroTier Network ID and NetBird setup key
+        good_nwid = NH.cmd_read_clipboard("zt-nwid", argv_override=[sys.executable, "-c", "print('8056C2E21C000001')"])
+        self.assertTrue(good_nwid["ok"], good_nwid)
+        self.assertEqual(good_nwid["value"], "8056c2e21c000001")
+        bad_nwid = NH.cmd_read_clipboard("zt-nwid", argv_override=[sys.executable, "-c", "print('not-hex')"])
+        self.assertFalse(bad_nwid["ok"])
+        good_nbk = NH.cmd_read_clipboard("nb-key", argv_override=[sys.executable, "-c", "print('A1B2C3D4-E5F6-7890')"])
+        self.assertTrue(good_nbk["ok"], good_nbk)
+
+    def test_vpn_parsers_and_unprivileged_vpn_actions(self):
+        # 1. ZeroTier network parser distinguishes OK vs ACCESS_DENIED
+        zt_nets = NH.parse_zerotier_networks(json.dumps([
+            {"id": "8056c2e21c000001", "name": "homelab", "status": "OK", "portDeviceName": "zt0", "assignedAddresses": ["10.243.1.2/16"]},
+            {"id": "a84ac5c10a123456", "name": "office", "status": "ACCESS_DENIED", "portDeviceName": "zt1", "assignedAddresses": []},
+        ]))
+        self.assertEqual(len(zt_nets), 2)
+        self.assertEqual(zt_nets[0]["authStatus"], "authorized")
+        self.assertEqual(zt_nets[0]["authUrl"], "")
+        self.assertEqual(zt_nets[1]["authStatus"], "unauthorized")
+        self.assertEqual(zt_nets[1]["authUrl"], "https://my.zerotier.com/network/a84ac5c10a123456")
+
+        # 2. ZeroTier join/leave validation, auth-token setup hint, and post-join authorization status
+        bad_join = NH.cmd_vpn_join_zt(json.dumps({"networkId": "--flag"}), bin_path="/usr/bin/zerotier-cli")
+        self.assertFalse(bad_join["ok"])
+
+        def zt_runner_unauth(argv, timeout, max_bytes, merge_stderr, extra_env):
+            if "join" in argv:
+                return 0, "200 join OK"
+            return 0, json.dumps([{"id": "a84ac5c10a123456", "name": "office", "status": "ACCESS_DENIED", "portDeviceName": "zt1", "assignedAddresses": []}])
+
+        j_res = NH.cmd_vpn_join_zt(json.dumps({"networkId": "A84AC5C10A123456"}), bin_path="/usr/bin/zerotier-cli", runner=zt_runner_unauth)
+        self.assertTrue(j_res["ok"], j_res)
+        self.assertEqual(j_res["authStatus"], "unauthorized")
+        self.assertEqual(j_res["authUrl"], "https://my.zerotier.com/network/a84ac5c10a123456")
+
+        def zt_runner_no_tok(argv, timeout, max_bytes, merge_stderr, extra_env):
+            return 1, "zerotier-cli: authtoken.secret not found or readable in /var/lib/zerotier-one (try again as root)"
+
+        nt_res = NH.cmd_vpn_join_zt(json.dumps({"networkId": "8056c2e21c000001"}), bin_path="/usr/bin/zerotier-cli", runner=zt_runner_no_tok)
+        self.assertFalse(nt_res["ok"])
+        self.assertEqual(nt_res.get("needsSetup"), "zerotier")
+
+        # 3. Tailscale NeedsLogin / NeedsMachineAuth parsing & Headscale HTTPS-only guard
+        ts_login = NH.parse_tailscale_mesh(json.dumps({
+            "BackendState": "NeedsLogin",
+            "AuthURL": "https://login.tailscale.com/a/abc123",
+            "Self": {"TailscaleIPs": []},
+        }), set())
+        assert ts_login is not None
+        self.assertEqual(ts_login["authStatus"], "needs_login")
+        self.assertEqual(ts_login["authUrl"], "https://login.tailscale.com/a/abc123")
+        self.assertFalse(NH.cmd_vpn_ts_up(json.dumps({"loginServer": "http://insecure.local"}), bin_path="/usr/bin/tailscale")["ok"])
+
+        # 4. NetBird setup key passed ONLY via NB_SETUP_KEY env, NEVER in argv!
+        nb_calls = []
+
+        def nb_runner(argv, timeout, max_bytes, merge_stderr, extra_env):
+            nb_calls.append((argv, extra_env))
+            if "up" in argv:
+                return 0, "Please authenticate at https://app.netbird.io/login?code=XYZ"
+            return 0, json.dumps({"netbirdIp": "", "management": {"connected": False, "error": "needs login"}})
+
+        nb_res = NH.cmd_vpn_nb_up(
+            json.dumps({"setupKey": "SECRET-SETUP-KEY-12345", "managementUrl": "https://mgmt.example.com"}),
+            bin_path="/usr/bin/netbird",
+            runner=nb_runner,
+        )
+        self.assertTrue(nb_res["ok"], nb_res)
+        self.assertEqual(nb_res["authStatus"], "needs_login")
+        self.assertEqual(nb_res["authUrl"], "https://app.netbird.io/login?code=XYZ")
+        self.assertNotIn("SECRET-SETUP-KEY-12345", " ".join(nb_calls[0][0]))
+        self.assertEqual(nb_calls[0][1]["NB_SETUP_KEY"], "SECRET-SETUP-KEY-12345")
+
+        # 5. WireGuard NetworkManager parser & strict wireguard-only UUID guard (never toggles Wi-Fi!)
+        nm_out = "\n".join([
+            "Home\\:WG:11111111-2222-3333-4444-555555555555:wireguard:activated:wg0",
+            "CorpWiFi:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:802-11-wireless:activated:wlan0",
+        ])
+        wg_profs = NH.parse_nm_wireguard_profiles(nm_out)
+        self.assertEqual(len(wg_profs), 1)
+        self.assertEqual(wg_profs[0]["name"], "Home:WG")
+        self.assertTrue(wg_profs[0]["active"])
+
+        nm_calls = []
+
+        def nm_runner(argv, timeout, max_bytes, merge_stderr, extra_env):
+            nm_calls.append(argv)
+            if "show" in argv:
+                return 0, nm_out
+            return 0, "Connection successfully activated"
+
+        # Attempting to disconnect Wi-Fi UUID via WireGuard endpoint MUST BE REFUSED!
+        wifi_refused = NH.cmd_vpn_wg_down(
+            json.dumps({"uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}),
+            bin_path="/usr/bin/nmcli",
+            runner=nm_runner,
+        )
+        self.assertFalse(wifi_refused["ok"])
+        self.assertEqual(len(nm_calls), 1)  # only `show`, NEVER `down`!
+
+        wg_ok = NH.cmd_vpn_wg_down(
+            json.dumps({"uuid": "11111111-2222-3333-4444-555555555555"}),
+            bin_path="/usr/bin/nmcli",
+            runner=nm_runner,
+        )
+        self.assertTrue(wg_ok["ok"], wg_ok)
+        self.assertEqual(nm_calls[-1][-2:], ["uuid", "11111111-2222-3333-4444-555555555555"])
+
 
 if __name__ == "__main__":
     unittest.main()
